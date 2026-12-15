@@ -203,6 +203,34 @@ pub fn slot_accepts(slot: usize, is_fuel: bool, is_bucket: bool, is_station_item
     }
 }
 
+/// Upstream's energy bar height in GUI pixels (`ChargingStationScreen`
+/// renderBg: `height = 70`).
+pub const ENERGY_BAR_HEIGHT: i32 = 70;
+/// Upstream's burn bar height in GUI pixels (`maxHeight = 13`).
+pub const BURN_BAR_HEIGHT: i32 = 13;
+
+/// The filled height of the energy bar: upstream's truncating
+/// `energy * 70 / maxPower`, clamped to the bar.
+#[must_use]
+pub fn energy_bar_height(energy: i32, capacity: i32) -> i32 {
+    if capacity <= 0 {
+        return 0;
+    }
+    let filled = i64::from(energy) * i64::from(ENERGY_BAR_HEIGHT) / i64::from(capacity);
+    filled.clamp(0, i64::from(ENERGY_BAR_HEIGHT)) as i32
+}
+
+/// The filled height of the burn bar: upstream's truncating
+/// `counter * 13 / maxBurn`, clamped to the bar; no fuel loaded draws nothing.
+#[must_use]
+pub fn burn_bar_height(counter: i32, max_burn: i32) -> i32 {
+    if max_burn <= 0 {
+        return 0;
+    }
+    let filled = i64::from(counter) * i64::from(BURN_BAR_HEIGHT) / i64::from(max_burn);
+    filled.clamp(0, i64::from(BURN_BAR_HEIGHT)) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,6 +548,59 @@ mod tests {
     fn slots_outside_the_station_keep_the_engines_answer() {
         assert!(slot_accepts(2, false, false, false));
         assert!(slot_accepts(36, false, false, false));
+    }
+
+    #[test]
+    fn the_energy_bar_fill_is_the_truncated_fraction_of_full() {
+        assert_eq!(energy_bar_height(0, CAPACITY), 0, "empty draws nothing");
+        assert_eq!(
+            energy_bar_height(500_000, CAPACITY),
+            35,
+            "half full is half of 70px"
+        );
+        assert_eq!(energy_bar_height(CAPACITY, CAPACITY), 70, "full is 70px");
+        assert_eq!(
+            energy_bar_height(CAPACITY + 1, CAPACITY),
+            70,
+            "over capacity clamps to the bar"
+        );
+        assert_eq!(
+            energy_bar_height(-5, CAPACITY),
+            0,
+            "negative clamps to empty"
+        );
+        assert_eq!(
+            energy_bar_height(500_000, 0),
+            0,
+            "no capacity draws nothing"
+        );
+        assert_eq!(
+            energy_bar_height(1, CAPACITY),
+            0,
+            "one FE truncates to zero pixels"
+        );
+    }
+
+    #[test]
+    fn the_burn_bar_fill_is_the_truncated_fraction_of_the_load() {
+        assert_eq!(burn_bar_height(32, 32), 13, "a fresh load is full");
+        assert_eq!(
+            burn_bar_height(16, 32),
+            6,
+            "half a load truncates 16*13/32 to 6px"
+        );
+        assert_eq!(burn_bar_height(0, 32), 0, "spent draws nothing");
+        assert_eq!(burn_bar_height(10, 0), 0, "no load draws nothing");
+        assert_eq!(
+            burn_bar_height(-1, 32),
+            0,
+            "negative counter clamps to empty"
+        );
+        assert_eq!(
+            burn_bar_height(99, 32),
+            13,
+            "over the load clamps to the bar"
+        );
     }
 
     /// The review finding: `/charginggadgets info` reports a station's slots and the charged

@@ -17,7 +17,7 @@ them, and the SDK package carries those two trees **unchanged** at its root.
 | `assets/charginggadgets/models/block/charging_station.json` | parent `minecraft:block/orientable_with_bottom`, which 26.3 has |
 | `assets/charginggadgets/models/item/charging_station.json` | parent = the block model |
 | `assets/charginggadgets/textures/block/charging_station_{bottom,frontoff,fronton,side,top}.png` | the five block textures |
-| `assets/charginggadgets/textures/gui/charging_station.png` | the GUI background — carried but **not drawn** (the pin's plain panel is used) |
+| `assets/charginggadgets/textures/gui/charging_station.png` | **removed in the GUI slice (0.2.5)**: the menu background and bars are drawn procedurally (fill rects at upstream geometry with sampled colours), so no jar-derived GUI texture ships |
 | `assets/charginggadgets/lang/en_us.json` | 4 keys, the jar's own names |
 | `data/charginggadgets/loot_table/blocks/charging_station.json` | upgraded: the pool's `conditions` list → one `condition` object (26.3) |
 | `data/charginggadgets/recipe/charging_station.json` | upgraded: `{"tag": "c:x"}` → `"#c:x"` (26.3) |

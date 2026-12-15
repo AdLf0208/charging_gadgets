@@ -56,7 +56,8 @@
 # fail. SELFTEST_BREAK=1 (or SELFTEST=1) flips I's 500,000 expectation to
 # 499,375, so that run must FAIL at I naming the observed FE.
 # SELFTEST_INSERT=1 (or SELFTEST=1) flips J's burned-buffer expectation to
-# 19,375. KEEP=1 keeps the scratch folder.
+# 19,375. SELFTEST_GUI=1 flips K's charged FE-fill expectation to zero pixels.
+# KEEP=1 keeps the scratch folder.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${CG_DEBUG:-}" ] || set -x
@@ -597,4 +598,72 @@ fi
 [ "$FUEL" = "empty" ] || fail "the coal was not consumed burning: fuel=$FUEL"
 echo "  coal accepted into the fuel slot through the menu and burned: buffer $STATION FE, fuel $FUEL"
 
-echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, and the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE"
+echo "== K: the menu draws its background and bar fills =="
+EV=$CLONE/ports/_shared/evidence/charginggadgets/guitexture
+mkdir -p "$EV"
+count_fills() { # count_fills PNG -> "FE BURN PANEL"
+    python3 - "$1" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+w, h = im.size
+fe = burn = panel = 0
+px = im.load()
+for yy in range(h):
+    for xx in range(w):
+        c = px[xx, yy]
+        if c == (255, 0, 0):
+            fe += 1
+        elif c == (255, 182, 0):
+            burn += 1
+        elif c == (198, 198, 198):
+            panel += 1
+print(fe, burn, panel)
+PY
+}
+# Rig the J station charged and burning, then freeze the counter by filling
+# the buffer (a full buffer pauses the burn with steps remaining).
+give_to "$SX" 101 -12 minecraft:coal
+ctl wait 12 >/dev/null
+say "charginggadgets energy $SX 101 -12 1000000"
+ctl wait 12 >/dev/null
+ctl wait 6 >/dev/null
+info "$SX" 101 -12
+expect_station 1000000
+[ "$COUNTER" -gt 0 ] || fail "the K rig is not burning after the coal load: counter=$COUNTER"
+[ "$MAXBURN" = 32 ] || fail "the K rig maxburn is $MAXBURN, expected 32"
+K_COUNTER=$COUNTER
+echo "  charged+burning rig parsed exact: FE=$STATION counter=$COUNTER/$MAXBURN"
+open_station_menu "$SX" 101 -12
+ctl wait 20 >/dev/null
+ctl screenshot "$EV/gui-charged.png" >/dev/null || fail "charged screenshot failed"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+info "$SX" 101 -12
+expect_station 1000000
+[ "$COUNTER" = "$K_COUNTER" ] || fail "the counter moved while full: $K_COUNTER -> $COUNTER"
+read FE_PX BURN_PX PANEL_PX <<<"$(count_fills "$EV/gui-charged.png")"
+echo "  charged shot pixels: FE red=$FE_PX burn amber=$BURN_PX panel grey=$PANEL_PX (FE=$STATION counter=$K_COUNTER/$MAXBURN)"
+[ "$PANEL_PX" -gt 0 ] || fail "charged shot has no panel background pixels"
+if [ "${SELFTEST_GUI:-0}" = 1 ]; then
+    echo "(selftest-gui: asserting the charged FE fill is absent)"
+    [ "$FE_PX" = 0 ] || fail "selftest-gui: charged FE fill pixels $FE_PX, expected 0"
+else
+    [ "$FE_PX" -gt 0 ] || fail "charged shot has no FE fill pixels (counter=$K_COUNTER)"
+    [ "$BURN_PX" -gt 0 ] || fail "charged shot has no burn fill pixels (counter=$K_COUNTER)"
+fi
+# Empty differential: the E2 station (0 FE, spent counter) fills absent.
+info "$SX" 101 -4
+expect_station 0
+[ "$COUNTER" = 0 ] || fail "the empty differential is burning: counter=$COUNTER"
+open_station_menu "$SX" 101 -4
+ctl wait 20 >/dev/null
+ctl screenshot "$EV/gui-empty.png" >/dev/null || fail "empty screenshot failed"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+read FE_PX BURN_PX PANEL_PX <<<"$(count_fills "$EV/gui-empty.png")"
+echo "  empty shot pixels: FE red=$FE_PX burn amber=$BURN_PX panel grey=$PANEL_PX"
+[ "$FE_PX" = 0 ] || fail "empty shot shows FE fill pixels: $FE_PX"
+[ "$BURN_PX" = 0 ] || fail "empty shot shows burn fill pixels: $BURN_PX"
+[ "$PANEL_PX" -gt 0 ] || fail "empty shot has no panel background pixels"
+echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE, and the menu draws its background with FE and burn fills matching the parsed buffer and counter"

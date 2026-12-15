@@ -575,9 +575,14 @@ suppression is needed anywhere in this crate.
    battery (upstream's own station refuses it). Deliberate: it is the pin's form
    of `charginggadgets:energy`, it keeps the place-to-restore behaviour, and it
    is what gives this port's game a chargeable item for the e2e.
-3. **No GUI texture and no bars.** The carried `textures/gui/charging_station.png`
-   is not drawn: the menu uses the pin's plain panel and slot frames, and the
-   energy/burn bars become numeric readouts. No hover tooltip inside the menu.
+3. **GUI background and bars — drawn procedurally since 0.2.5.** The menu now
+   sets its own background and draws the panel, slot frames, bar troughs and
+   FE/burn fills at upstream geometry with sampled colours (leg K screenshots);
+   the carried jar GUI texture was deleted unused, so no jar-derived GUI bytes
+   ship. Deviations from upstream art: solid fills instead of the textured
+   atlas (and no 1px baseline line at empty), no hover tooltip over the energy
+   bar, and the Inventory label sits over the energy bar's foot where the
+   engine places it.
 4. **Per-slot insert rules — closed for the menu path in the insert-rules
    slice (0.2.4), tick refusal retained elsewhere.** Upstream's
    `RestrictedSlot.mayPlace` and `ChargerItemHandler.insertItem` refuse a
@@ -802,3 +807,42 @@ The charging station menu now enforces upstream's per-slot insert rules: the fue
 ### Next slice
 
 The GUI texture and bars (deviation 3): upstream draws the carried charging_station.png panel with energy and burn bars, while the port's menu uses the plain panel with numeric readouts. Gate first whether the pin's screen draw surface can blit the carried GUI texture (or an equivalent texture region) from a native mod at 7ec3f5b, then a client-half slice with an offscreen screenshot assertion: open the station menu in a charged, burning state and assert the rendered frame shows the GUI background and a fill level matching the parsed FE and burn counter, against an empty-station differential; a SELFTEST flip of the expected fill must FAIL EXIT:1. If no texture blit surface exists, close as blocked with the exact missing symbol and keep deviation 3.
+
+## GUI background and bars (version 0.2.5, 2026-12-15)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+Gate first, logged before any edit in `ports/_shared/evidence/charginggadgets/guitexture/gate.log`. Ledger tier for this family is machines (server) plus a client GUI half (screen_draw is client-side); e2e legs are Tier L offscreen local, compile steps Tier R forwarded. Queue check first: local 5/5 running, 18 waiting, no charginggadgets orphan.
+
+### Gate cites and fill formulas
+
+Upstream at commit 5f6d7b63: `ChargingStationScreen.java:18` texture `charginggadgets:textures/gui/charging_station.png`; `:50` background blit at (leftPos, topPos) size 176x166; burn bar `:52-56` maxHeight 13, remaining = counter*13/maxBurn, blit src (176, 13-remaining) 14 wide by remaining+1 at (left+66, top+26+13-remaining); energy bar `:58-62` height 70, remaining = energy*70/maxPower, blit src (176, 84-remaining) 16 wide at (left+8, top+78-remaining); title label at (55,8) line 67; hover tooltip rect over the energy bar lines 33-39.
+
+Pin surfaces at 7ec3f5b: `DrawContext::sprite` (atlas sub-rect blit) and `DrawContext::fill` (solid GUI rect) both present; campaign-proven gauge pattern is fill rects (mekanismgenerators, refinedtypes), and no port uses sprite() for GUI yet, so fills are the minimal proven route. `Screen.own_background` leaves the plain panel and slot frames to the mod's screen_draw. Offscreen screenshot route proven by the insert-rules slice; screenshots here are read-opened (vision) and pixel-counted (PIL), the counts being the fail-capable assertion.
+
+Asset provenance: licence-gate reports MIT dispatchable (exit 0), so carrying upstream art would be licence-permissible and is stated here as the allowance considered. Instead the shipped GUI is procedural: the pre-existing carried jar png (2680 B, sha256 d6d1cfc0...ffc1e8, referenced by nothing) was deleted from the package and colours were sampled from it at the gate (panel C6C6C6, energy red FF0000, burn amber FFB600, slot frame 8B8B8B). Jar-derived GUI texture bytes in the 0.2.5 package: **0**. The slice-1 carried block/item textures are untouched by this slice.
+
+### What landed
+
+- Pure rules in runtime.rs: `energy_bar_height` (energy*70/capacity truncated, clamped 0..70, capacity 0 draws nothing) and `burn_bar_height` (counter*13/maxBurn truncated, clamped 0..13), with ENERGY_BAR_HEIGHT and BURN_BAR_HEIGHT constants. Two unit tests red first forwarded (30 passed, 2 failed), then green; unit total 32 passed.
+- `screen_draw` redrawn: procedural panel (176x166), two slot frames at the slot pixels, dark bar troughs at upstream geometry, FE fill (16 wide at x+8, height from the pure rule, drawn only when the height is positive — upstream's 1px baseline is omitted so empty reads empty) and burn fill (14 wide at x+66), plus upstream-positioned title (55,8) and Inventory labels (own_labels set, so the engine title no longer overlaps the FE bar; the first screenshot attempt showed that overlap and is kept). Numeric text readouts removed. Menu test updated for own_background and own_labels.
+- The jar GUI png deleted (package entries 32 to 31) and CONTENT.md updated.
+- Version bumped 0.2.4 to 0.2.5 after verifying 0.2.5 unused. Package: **0.2.5, 52,757 B, sha256 `2b3ca10105fa42f066c5ffaadeb4f752c9568b6fc798d021a4e4df6f1c71c447`**, rebuilt byte-identical twice forwarded. Before: 0.2.4, 54,023 B, sha256 `c8730ea902c7c38a02b5a15cea5a50b41bf6d8ee62a82b7d510e7c6e6ab1287d`.
+
+### In-game proof (leg K, offscreen, same run as A-J and CONTROL)
+
+Evidence `ports/_shared/evidence/charginggadgets/guitexture/e2e-default.log` PASS plus EXIT:0 on a released-launcher 0.2.110 game (no override). Rig parsed exact before the shot: FE=1000000, counter=12/32 (burn frozen by the full buffer). Charged screenshot pixel counts: FE red 10035, burn amber 630, panel grey 237562. Empty differential (E2 station, 0 FE, counter 0): FE red 0, burn amber 0, panel grey 237562. Vision read-open of both PNGs agrees with the counts: charged frame shows the grey panel titled Charging Station clear of a full-height red FE bar at left, a small amber burn segment at the foot of its dark trough, and the two grey slot frames; empty frame shows only the dark troughs, no red and no amber, with the station item in the charge slot. The earlier label-overlap attempt is kept as `e2e-default-attempt1-label-overlap.log` with its screenshot. Counterfactual `e2e-selftest-gui.log`: `SELFTEST_GUI=1` expects zero FE pixels in the charged shot and fails with `FAIL: selftest-gui: charged FE fill pixels 10035, expected 0` plus EXIT:1. Note the charged PNGs on disk after the selftest run are that run's (counter 13/32, burn 756 px, preserved as gui-charged-selftest.png); the default run's counts above are from its own log line.
+
+Coverage: GUI background, FE bar and burn bar are now `tested` (leg K, screenshots in evidence). Deviation 3 is closed as recorded above; deviations 2 and 5-10 remain (hover tooltip over the energy bar is part of deviation 3's remainder).
+
+### Ladder
+
+Forwarded first per step: test red then green 32 passed, clippy 0 warnings, fmt clean, builds forwarded twice byte-identical, check forwarded exit 0 for 0.2.5, fits forwarded full-hash exit 0, verify forwarded attempt failed on the remote relative path then local 1/1 exit 0. Launcher: forwarded attempt exit 127, then released 0.2.110 scoped-local exit 0 with no override line, game `native-7ec3f5b-320aa5423755` with charginggadgets 0.2.5 and nothing left out. E2E forwarded attempts exit 127 for both legs; proof legs scoped-local offscreen on the released game (vision read-opened as above).
+
+### Changelog for 0.2.5
+
+The charging station menu now draws its own background with upstream's bar geometry: a red energy bar that fills with the stored FE and an amber burn bar that fills with the burning steps, over a plain panel with framed slots. The numeric readouts are replaced by the bars, the unused carried GUI texture no longer ships, and all station behaviour is otherwise unchanged and re-proven in game in the same run.
+
+### Next slice
+
+The remaining deviation 5 item: a stack of more than one item in the charge slot is left alone by the tick (the engine's item-energy helpers act on one item, and the tick's count check leaves multi-stacks untouched), while upstream keeps one component for the whole stack and charges it. Gate first whether charging one item out of a counted stack (split-one charge, or stack-wide energy) is expressible with the pin's item-energy surface at 7ec3f5b without breaking the count-1 conservation proofs. Concrete assertion if expressible: seat a stack of 2 station items in the charge slot of a station holding 10000 FE, tick, and assert the parsed info line shows the charge slot holding exactly one item charged by exactly 2500 FE (or the stack charged by the gated rule) with the station debited by exactly the moved amount and no FE created; a stone stack differential takes nothing; a SELFTEST flip of the moved amount must FAIL EXIT:1. If only split-or-nothing is expressible, state that deviation precisely. After deviation 5, the remaining slice-1 gaps are the GUI hover tooltip (deviation 3 remainder), config file (6), particles/sounds/comparator (7) and the advancement carry (9).

@@ -20,7 +20,8 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, SLOT_CHARGE, SLOT_FUEL, Station, slot_accepts,
+    CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, SLOT_CHARGE, SLOT_FUEL, Station, burn_bar_height,
+    energy_bar_height, slot_accepts,
 };
 
 /// The station block and its item (`BlockRegistry.CHARGING_STATION`).
@@ -133,8 +134,10 @@ pub(crate) fn item_buffer() -> (u32, u32) {
     (CAPACITY as u32, MAX_TRANSFER as u32)
 }
 
-/// The station's menu (`native_screen`, API 19): upstream's 176 x 166 panel
-/// with its two slots at `ChargingStationContainer`'s pixels.
+/// The station menu (`native_screen`, API 19): upstream's 176 x 166 panel
+/// with its two slots at `ChargingStationContainer`'s pixels. The background
+/// is the mod's own (procedural panel, slot frames and bars in `screen_draw`),
+/// so Horizon leaves out its plain panel and slot frames.
 pub(crate) fn menu() -> Screen {
     Screen {
         width: 176.0,
@@ -142,11 +145,19 @@ pub(crate) fn menu() -> Screen {
         slots: vec![Some([65.0, 43.0]), Some([119.0, 43.0])],
         inventory_y: 84.0,
         inventory_x: 8.0,
-        own_labels: false,
-        own_background: false,
+        own_labels: true,
+        own_background: true,
         ..Screen::default()
     }
 }
+
+/// Procedural GUI colours, sampled from upstream's atlas at the gate: panel
+/// grey, slot frame grey, bar trough dark, energy red, burn amber.
+const GUI_PANEL: u32 = 0xFFC6_C6C6;
+const GUI_SLOT_FRAME: u32 = 0xFF8B_8B8B;
+const GUI_TROUGH: u32 = 0xFF37_3737;
+const GUI_ENERGY: u32 = 0xFFFF_0000;
+const GUI_BURN: u32 = 0xFFFF_B600;
 
 /// The station saved in a block entity's compound; a fresh one is empty.
 pub(crate) fn read(saved: &Tag) -> Station {
@@ -571,27 +582,46 @@ impl BlockEntityPart for StationPart {
         Some(menu())
     }
 
-    /// The readouts (`native_screen_draw`, API 19): the buffer and the burning
-    /// steps, from the menu's data slots `[energy/32, capacity/32, counter,
-    /// maxburn]`.
+    /// The station menu's own background and bars (`native_screen_draw`,
+    /// API 19), from the menu's data slots `[energy/32, capacity/32, counter,
+    /// maxburn]`: the procedural panel, slot frames and bar troughs upstream's
+    /// texture atlas draws, with the energy fill (70px at x+8) and burn fill
+    /// (13px at x+66) at upstream's geometry and heights. An empty bar draws
+    /// no fill pixels (upstream's 1px baseline line is omitted so empty reads
+    /// empty). Numeric readouts are gone; the bars carry the values.
     fn screen_draw(&self, _host: &dyn ClientHost, event: &mut ScreenDrawEvent<'_>) {
         let energy = event.data.first().copied().unwrap_or(0) * 32;
         let capacity = event.data.get(1).copied().unwrap_or(0) * 32;
         let counter = event.data.get(2).copied().unwrap_or(0);
         let max_burn = event.data.get(3).copied().unwrap_or(0);
-        let energy_text = format!("{energy}/{capacity} FE");
-        let burn_text = if max_burn > 0 && counter > 0 {
-            format!("{counter}/{max_burn}")
-        } else {
-            "-".to_owned()
-        };
         let [x, y] = event.origin;
-        event
-            .draw
-            .text(&energy_text, [x + 8.0, y + 8.0], 0xFF404040, false);
-        event
-            .draw
-            .text(&burn_text, [x + 66.0, y + 8.0], 0xFF404040, false);
+        let draw = &mut event.draw;
+        draw.fill([x, y, 176.0, 166.0], GUI_PANEL);
+        for slot_x in [64.0, 118.0] {
+            draw.fill([x + slot_x, y + 42.0, 20.0, 20.0], GUI_SLOT_FRAME);
+        }
+        draw.fill([x + 8.0, y + 8.0, 16.0, 71.0], GUI_TROUGH);
+        draw.fill([x + 66.0, y + 26.0, 14.0, 14.0], GUI_TROUGH);
+        let energy_height = energy_bar_height(energy, capacity);
+        if energy_height > 0 {
+            let remaining = energy_height as f32;
+            draw.fill(
+                [x + 8.0, y + 78.0 - remaining, 16.0, remaining + 1.0],
+                GUI_ENERGY,
+            );
+        }
+        let burn_height = burn_bar_height(counter, max_burn);
+        if burn_height > 0 {
+            let remaining = burn_height as f32;
+            draw.fill(
+                [x + 66.0, y + 39.0 - remaining, 14.0, remaining + 1.0],
+                GUI_BURN,
+            );
+        }
+        // Upstream renderLabels: the block name at (55, 8) in dark gray,
+        // clear of the energy bar; the inventory label above the grid.
+        draw.text("Charging Station", [x + 55.0, y + 8.0], 0xFF40_4040, false);
+        draw.text("Inventory", [x + 8.0, y + 74.0], 0xFF40_4040, false);
     }
 }
 
@@ -988,6 +1018,9 @@ mod tests {
             "ChargingStationContainer's fuel and charge slots"
         );
         assert_eq!([screen.inventory_x, screen.inventory_y], [8.0, 84.0]);
-        assert!(!screen.own_labels && !screen.own_background);
+        assert!(
+            screen.own_labels && screen.own_background,
+            "the mod draws its own labels and procedural background"
+        );
     }
 }
