@@ -57,7 +57,10 @@
 # 499,375, so that run must FAIL at I naming the observed FE.
 # SELFTEST_INSERT=1 (or SELFTEST=1) flips J's burned-buffer expectation to
 # 19,375. SELFTEST_GUI=1 flips K's charged FE-fill expectation to zero pixels.
-# KEEP=1 keeps the scratch folder.
+#  L  a two-item charge stack (seated by menu merge): the tick charges the
+#     one stack pool at 2500 FE a tick until the station is drained, total
+#     conserved; a two-stone stack takes nothing.
+# SELFTEST_MULTI=1 flips L's moved-pool expectation. KEEP=1 keeps the scratch folder.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${CG_DEBUG:-}" ] || set -x
@@ -666,4 +669,64 @@ echo "  empty shot pixels: FE red=$FE_PX burn amber=$BURN_PX panel grey=$PANEL_P
 [ "$FE_PX" = 0 ] || fail "empty shot shows FE fill pixels: $FE_PX"
 [ "$BURN_PX" = 0 ] || fail "empty shot shows burn fill pixels: $BURN_PX"
 [ "$PANEL_PX" -gt 0 ] || fail "empty shot has no panel background pixels"
-echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE, and the menu draws its background with FE and burn fills matching the parsed buffer and counter"
+echo "== L: a two-item charge stack charges as one pool =="
+place_station "$SX" 101 13
+# Two single station items in two hotbar slots: a left-click pickup carries a
+# whole count-2 stack at once, so the merge is seated one item at a time.
+ctl command "item replace entity @s hotbar.0 with charginggadgets:charging_station 1" >/dev/null
+ctl wait 4 >/dev/null
+ctl command "item replace entity @s hotbar.1 with charginggadgets:charging_station 1" >/dev/null
+ctl wait 4 >/dev/null
+open_station_menu "$SX" 101 13
+menu_pick_and_click "$CHARGE_SCREEN" charginggadgets:charging_station
+menu_pick_and_click "$CHARGE_SCREEN" charginggadgets:charging_station
+[ "$(ctl screen | jq -r --argjson s "$CHARGE_SCREEN" '.slots[] | select(.slot == $s) | .count // 0')" = 2 ] \
+    || fail "the charge slot is not a two-item stack after the menu merges: $(ctl screen | jq -c '.slots')"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+say "charginggadgets energy $SX 101 13 10000"
+ctl wait 12 >/dev/null
+info "$SX" 101 13
+case "$CHARGE" in
+    *"x2"*) ;;
+    *) fail "the charge slot is not a two-item stack in the info line: charge=$CHARGE" ;;
+esac
+# Four ticks at 2500 FE drain the 10000 buffer into the one stack pool; the
+# reads below run at least 12 ticks after the set, when the move is complete
+# and stable (no fuel in slot 0, so nothing burns).
+[ $((STATION + ITEM)) -eq 10000 ] \
+    || fail "the two-item move did not conserve: station $STATION + pool $ITEM != 10000 (charge=$CHARGE)"
+if [ "${SELFTEST_MULTI:-0}" = 1 ]; then
+    echo "(selftest-multi: asserting the pool holds 9375)"
+    expect_item 9375
+else
+    expect_item 10000
+    expect_station 0
+fi
+echo "  two-item stack charged as one pool: station $STATION FE + pool $ITEM FE = $((STATION + ITEM)) FE conserved (charge=$CHARGE)"
+
+echo "== L2: a two-stone charge stack takes nothing =="
+place_station "$SX" 101 -13
+# Seating only (the gated proof above is the menu path): every insertion path
+# now refuses a second stone at charge (insert rules), so the differential
+# stack is written straight into the block container slot 1.
+ctl command "execute in minecraft:the_end run item replace block $SX 101 -13 container.1 with minecraft:stone 2" >/dev/null
+ctl wait 6 >/dev/null
+info "$SX" 101 -13
+case "$CHARGE" in
+    "minecraft:stone x2 no buffer") ;;
+    *) fail "the charge slot is not a two-stone stack after seating: charge=$CHARGE" ;;
+esac
+say "charginggadgets energy $SX 101 -13 10000"
+ctl wait 12 >/dev/null
+ctl wait 40 >/dev/null
+info "$SX" 101 -13
+expect_station 10000
+[ "$BUFFER" = 0 ] || fail "the stone stack declared a buffer: charge=$CHARGE"
+case "$CHARGE" in
+    "minecraft:stone x2 no buffer") ;;
+    *) fail "the charge slot is not the two-stone stack: charge=$CHARGE" ;;
+esac
+echo "  two-stone stack took nothing: station still holds $STATION FE (charge=$CHARGE)"
+
+echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE, the menu draws its background with FE and burn fills matching the parsed buffer and counter, and a two-item charge stack charges as one conserved pool while a two-stone stack takes nothing"

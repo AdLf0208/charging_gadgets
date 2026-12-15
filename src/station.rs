@@ -21,7 +21,7 @@ use mod_api::{
 
 use crate::runtime::{
     CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, SLOT_CHARGE, SLOT_FUEL, Station, burn_bar_height,
-    energy_bar_height, slot_accepts,
+    energy_bar_height, slot_accepts, stack_pool,
 };
 
 /// The station block and its item (`BlockRegistry.CHARGING_STATION`).
@@ -700,14 +700,11 @@ fn charge_slot(station: &mut Station, slot: &mut Option<ItemStack>) {
     }
 }
 
-/// The charge one item of `stack` keeps, 0 when it has none or the stack holds
-/// more than one item (the engine's item helpers act on one item at a time).
+/// The charge pool `stack` carries: one component for the whole stack
+/// (upstream's stack-wide energy), whatever its count.
 fn stack_charge(stack: &ItemStack) -> i32 {
-    if stack.count() != 1 {
-        return 0;
-    }
     match custom_data_of(stack) {
-        Some(data) => item_energy_of(&data),
+        Some(data) => stack_pool(stack.count(), item_energy_of(&data)),
         None => 0,
     }
 }
@@ -721,14 +718,14 @@ fn custom_data_of(stack: &ItemStack) -> Option<Compound> {
     }
 }
 
-/// One item of `stack` holding `amount` more FE: what it took and the item it
-/// becomes, or `None` when it holds no buffer or can take nothing.
+/// `stack` holding `amount` more FE in its one pool: what it took and the
+/// stack it becomes (count preserved), or `None` when it can take nothing.
 fn charged(stack: &ItemStack, amount: i32) -> Option<(i32, ItemStack)> {
-    if stack.count() != 1 {
+    if stack.count() == 0 {
         return None;
     }
     let mut data = custom_data_of(stack).unwrap_or_default();
-    let held = item_energy_of(&data);
+    let held = stack_pool(stack.count(), item_energy_of(&data));
     let room = CAPACITY.saturating_sub(held).max(0);
     let took = amount.clamp(0, MAX_TRANSFER).min(room);
     if took == 0 {

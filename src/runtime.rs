@@ -231,6 +231,14 @@ pub fn burn_bar_height(counter: i32, max_burn: i32) -> i32 {
     filled.clamp(0, i64::from(BURN_BAR_HEIGHT)) as i32
 }
 
+/// The charge pool a charge-slot stack carries: upstream keeps one energy
+/// component for the whole stack, so any positive count reads the same pool
+/// (never per-item), and an empty stack carries nothing.
+#[must_use]
+pub fn stack_pool(count: u32, stored: i32) -> i32 {
+    if count == 0 { 0 } else { stored.max(0) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,6 +609,20 @@ mod tests {
             13,
             "over the load clamps to the bar"
         );
+    }
+
+    #[test]
+    fn a_stack_carries_one_pool_whatever_its_count() {
+        assert_eq!(stack_pool(1, 5000), 5000, "one item pool");
+        assert_eq!(
+            stack_pool(2, 5000),
+            5000,
+            "two items share the one stack pool, not double"
+        );
+        assert_eq!(stack_pool(64, 5000), 5000, "a full stack still one pool");
+        assert_eq!(stack_pool(0, 5000), 0, "an empty stack carries nothing");
+        assert_eq!(stack_pool(2, -5), 0, "a negative read clamps to empty");
+        assert_eq!(stack_pool(2, 0), 0);
     }
 
     /// The review finding: `/charginggadgets info` reports a station's slots and the charged

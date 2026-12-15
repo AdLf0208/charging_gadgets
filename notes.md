@@ -593,9 +593,11 @@ suppression is needed anywhere in this crate.
    helper still sit inert and are refused by the tick, as before; the
    automation occupancy clause (charge slot takes nothing while occupied)
    is engine merge mechanics here, not a ported rule.
-5. **A stack of more than one item in the charge slot is left alone** (the
-   engine's item-energy helpers act on one item of a stack; upstream keeps one
-   component for the whole stack). The e2e only ever puts one item there.
+5. **Multi-item charge stacks — closed in the multi-item slice (0.2.6).** The
+   charge slot now charges a counted stack as upstream does: one energy pool
+   for the whole stack, moved at 2500 FE a tick with exact debit (leg L). The
+   harness `/item` command still seats through the capability handler, whose
+   behaviour on counted stacks is not claimed here.
 6. **No config file.** `chargerMaxEnergy` is the constant 1,000,000 (upstream's
    default); `config/` is not created.
 7. **No particles, sounds or `lit`-style visuals**, no comparator output, no
@@ -846,3 +848,41 @@ The charging station menu now draws its own background with upstream's bar geome
 ### Next slice
 
 The remaining deviation 5 item: a stack of more than one item in the charge slot is left alone by the tick (the engine's item-energy helpers act on one item, and the tick's count check leaves multi-stacks untouched), while upstream keeps one component for the whole stack and charges it. Gate first whether charging one item out of a counted stack (split-one charge, or stack-wide energy) is expressible with the pin's item-energy surface at 7ec3f5b without breaking the count-1 conservation proofs. Concrete assertion if expressible: seat a stack of 2 station items in the charge slot of a station holding 10000 FE, tick, and assert the parsed info line shows the charge slot holding exactly one item charged by exactly 2500 FE (or the stack charged by the gated rule) with the station debited by exactly the moved amount and no FE created; a stone stack differential takes nothing; a SELFTEST flip of the moved amount must FAIL EXIT:1. If only split-or-nothing is expressible, state that deviation precisely. After deviation 5, the remaining slice-1 gaps are the GUI hover tooltip (deviation 3 remainder), config file (6), particles/sounds/comparator (7) and the advancement carry (9).
+
+## Multi-item charge slot (version 0.2.6, 2026-12-15)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+Gate first, logged before any edit in `ports/_shared/evidence/charginggadgets/multiitemcharge/gate.log`. Ledger tier for this family is machines (server tick plus item-energy surface); menu placement legs run offscreen local, compile steps forwarded. Queue check first: local 5/5 running, 14 waiting, no charginggadgets orphan.
+
+### Gate cites and move derivation
+
+Upstream at commit 5f6d7b63: ticker `ChargingStationTile.java:91-93` charges whatever stack sits in CHARGE at any count; `chargeItem` lines 98-106 takes the stack's item-energy capability, receives min(stored, 2500), and debits exactly what was accepted. The capability backs onto the stack's single energy component, so the pool is stack-wide (one value for the whole stack, capped as one item's storage), never per-item. The occupancy clause (`ChargerItemHandler.java:34`, refused while the charge slot is occupied) binds automation inserts only; menu mayPlace (line 125) has no occupancy check, so a player menu merge is upstream's only path to a counted charge stack.
+
+Landed port composition before this slice: the tick already rewrote the whole slot stack with the pool charge (clone plus component patch, count preserved), but `stack_charge` and `charged` both returned nothing for count != 1. The gated move is therefore stack-wide exactly as upstream: remove those two count guards behind a pure pool read. No split primitive is needed (the slot holds one stack; splitting would need a second home) and none is used.
+
+Pin surfaces: ItemStack clone/apply_components/count already in use; Station::charge_step is count-agnostic (pool in, debit out); info readout prints count and pool (`x2 10000/1000000 FE`); menu merge mechanics proven by the insert-rules slice. New pure helper `runtime::stack_pool(count, stored)` (0 at count 0, else clamped stored) is the TDD seam.
+
+### What landed
+
+- `runtime::stack_pool` with one unit test red first forwarded (32 passed, 1 failed), then green; unit total 33 passed.
+- Glue: `stack_charge` reads the pool at any positive count via stack_pool; `charged` grows the same pool preserving count (still refusing count 0). The capability-handler path (`/item` command) is unchanged and unclaimed for counted stacks.
+- Version bumped 0.2.5 to 0.2.6 after verifying 0.2.6 unused. Package: **0.2.6, 52,994 B, sha256 `67a1bbdd54f208bb0846305d13f363885257b4179882d2f683d27e60fe0ce372`**, 31 entries, rebuilt byte-identical twice forwarded. Before: 0.2.5, 52,757 B, sha256 `2b3ca10105fa42f066c5ffaadeb4f752c9568b6fc798d021a4e4df6f1c71c447`.
+
+### In-game proof (leg L, menu path, same run as A-K and CONTROL)
+
+Evidence `ports/_shared/evidence/charginggadgets/multiitemcharge/e2e-default.log`, PASS plus EXIT:0 on a released-launcher 0.2.110 game (no override). Two single station items are menu-merged into the charge slot (screen count 2 parsed; a whole-stack pickup attempt is kept as attempt 1, where the second click grabbed leg I's carried drop instead). With the station set to exactly 10000 FE and no fuel burning, the tick window drains the station into the one pool: parsed info `charginggadgets:charging_station x2 10000/1000000 FE` with station 0 FE, total conserved-checked in the harness (station + pool = 10000 exact, no FE created). Differential: a two-stone charge stack (seated by block-container write as setup, since every insertion path now refuses stone at charge) takes nothing over 40 ticks — station still exactly 10000 FE, charge `minecraft:stone x2 no buffer`. Counterfactual `e2e-selftest-multi.log`: `SELFTEST_MULTI=1` expects a 9375 pool and fails with `FAIL: the charge slot's item holds 10000 FE, expected 9375` plus EXIT:1. A debug-traced attempt is kept (third container-helper merge exits 1 under the insert rules, which is why the differential seats by container write). K's GUI legs are green in the same run (charged FE red 10035, empty 0); no new screenshot claim is made for L (parsed proof only, stated), and the charged PNG on disk is the selftest-multi run's (preserved as gui-charged-selftest-multi.png).
+
+Coverage: multi-item charge stacks are now `tested` (leg L). Deviation 5 is closed as recorded above; deviations 2, 6, 7, 9, 10 remain, plus deviation 3's hover-tooltip remainder.
+
+### Ladder
+
+Forwarded first per step: test red then green 33 passed, clippy 0 warnings, fmt clean, builds forwarded twice byte-identical, check forwarded exit 0 for 0.2.6, fits forwarded full-hash exit 0, verify forwarded attempt failed on the remote relative path then local 1/1 exit 0. Launcher: forwarded attempt exit 127, then released 0.2.110 scoped-local exit 0 with no override line, game `native-7ec3f5b-c1733611d0eb` with charginggadgets 0.2.6 and nothing left out. E2E forwarded attempts exit 127 for both legs; proof legs scoped-local offscreen on the released game.
+
+### Changelog for 0.2.6
+
+A stack of station items in the charge slot now charges as one pool: menu-merge two items into the charge slot and the station fills their shared charge at 2500 FE a tick, debited exactly, with the total conserved. Single-item charging, burning, breaking and all GUI behaviour are unchanged and re-proven in game in the same run.
+
+### Next slice
+
+The GUI hover tooltip (deviation 3 remainder): upstream shows the energy and burn-time lines when hovering the energy bar (ChargingStationScreen.java:33-39). Gate first whether the pin screen-draw surface can draw a tooltip at reading time and whether ctl guide-hover route exists offscreen. Concrete assertion if expressible: hover the charged station's energy bar and assert the parsed tooltip lines read the exact FE and remaining burn seconds at the frozen rig (1000000 FE, counter 12/32 at shot time), empty differential shows the no-fuel line, and a SELFTEST flip of the expected FE text must FAIL EXIT:1, with the tooltip frame screenshot read-opened. If no tooltip surface or hover route exists, close as blocked with the exact missing symbol and keep the deviation. After that, the remaining slice-1 gaps are config (6), particles/sounds/comparator (7) and the advancement carry (9).
