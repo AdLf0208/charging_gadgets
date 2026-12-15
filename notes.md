@@ -578,12 +578,16 @@ suppression is needed anywhere in this crate.
 3. **No GUI texture and no bars.** The carried `textures/gui/charging_station.png`
    is not drawn: the menu uses the pin's plain panel and slot frames, and the
    energy/burn bars become numeric readouts. No hover tooltip inside the menu.
-4. **No per-slot insert rules.** Upstream's `RestrictedSlot.mayPlace` and
-   `ChargerItemHandler.insertItem` refuse a non-fuel item in slot 0 and a
-   non-chargeable one in slot 1; here both slots accept any item and the **tick**
-   refuses what it cannot burn or charge (a non-fuel item sits in the fuel slot
-   doing nothing, a non-chargeable item sits in the charge slot doing nothing).
-   The menu-slot-rules hook is library-side and cannot reach the bundle.
+4. **Per-slot insert rules — closed for the menu path in the insert-rules
+   slice (0.2.4), tick refusal retained elsewhere.** Upstream's
+   `RestrictedSlot.mayPlace` and `ChargerItemHandler.insertItem` refuse a
+   non-fuel item in slot 0 and a non-chargeable one in slot 1; the port's menu
+   now answers the same through `MenuPart::menu_slot_rules` (fuel: burn time,
+   fuel component, or bucket; charge: station item only), proven through the
+   menu click path in leg J. Items inserted by automation or the container
+   helper still sit inert and are refused by the tick, as before; the
+   automation occupancy clause (charge slot takes nothing while occupied)
+   is engine merge mechanics here, not a ported rule.
 5. **A stack of more than one item in the charge slot is left alone** (the
    engine's item-energy helpers act on one item of a stack; upstream keeps one
    component for the whole stack). The e2e only ever puts one item there.
@@ -758,3 +762,43 @@ Breaking a charging station now keeps its FE on the dropped item: a station brok
 ### Next slice
 
 Per-slot insert rules (deviation 4): upstream RestrictedSlot refuses a non-fuel item in slot 0 and a non-chargeable item in slot 1, while the port accepts both and refuses in the tick. Gate first whether a menu-slot-rules surface exists at 7ec3f5b that a native mod can name, and whether a ctl route reaches it (menu click path, not the container helper which bypasses menus). Concrete assertion if expressible: with a station open, attempt to place dirt into the charge slot through the menu click path and assert the parsed info line still shows the charge slot empty (or unchanged) and the dirt stack unmoved in the inventory, while coal into the fuel slot succeeds and burns; stone in the fuel slot is the differential; a SELFTEST flip of the charge-slot contents must FAIL EXIT:1. If no expressible route exists, close as blocked with the exact missing symbol and keep deviation 4.
+
+## Per-slot insert rules (version 0.2.4, 2026-12-15)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+Gate first, logged before any edit in `ports/_shared/evidence/charginggadgets/insert-rules/gate.log`. Queue check first: local 5/5 running, 10 waiting, no charginggadgets orphan; compile steps forwarded first, released launcher 0.2.110 primary per leg (pin-built override only on a fresh logged refusal; none occurred).
+
+### Gate cites and rule table
+
+Upstream at commit 5f6d7b63: `ChargingStationTile.java:30-32` Slots FUEL(0), CHARGE(1). Menu path `ChargingStationContainer.java:49-50` places RestrictedSlot fuel then charge; `RestrictedSlot.mayPlace` at lines 123-131: CHARGE accepts only a stack with the item-energy capability (line 125), FUEL accepts only burnTime != 0 (line 128). Automation path `ChargerItemHandler.java:27-38`: FUEL bucket always inserted (lines 28-29), FUEL burnTime at most 0 refused (lines 31-32), CHARGE refused without the capability or while occupied (lines 34-35).
+
+Port rule table (runtime `slot_accepts`, glue computes the inputs): slot 0 accepts bucket or smelting fuel; slot 1 accepts only the station item, the one item answering the item-energy capability in this game (the tick's existing identity equivalent); other slots keep the engine answer. The occupancy clause binds upstream's automation insert, not menu mayPlace, and is not ported as a rule.
+
+Pin surfaces at 7ec3f5b: `MenuPart::menu_slot_rules` with `MenuSlotRulesEvent` (menu, backing slot, container, stack, context, may_place, max_stack) is present and registered with `registrar.menu_part(menu_id, part)`, the disenchanting_table shape proven at this pin. The ctl menu route is interact to open, wait-for screen container, ctl screen slot listing (machine slots from 300), click-slot pickup then place — proven offscreen at this pin by disenchanting_table. This harness launches offscreen now (was headless) for the menu legs; no screenshot or visual claim is made, menus are asserted from parsed screen and info JSON.
+
+One measured surprise, recorded honestly: the first coal attempts read as refusals, and a panic probe (since removed) showed the lent menu host answering burn=1600 and fuel-component present for coal with the correct menu and backing slot — coal had in fact been accepted and consumed by the burn tick within a tick, so the harness slot assertion raced the burn. The harness now asserts carried-empty plus the exact burned buffer. A generated 347-entry vanilla fuel list was tried and removed again as unnecessary once the probe showed both live reads working on the lent host; the shipped rule unions burn time and fuel-component presence only.
+
+### What landed
+
+- `runtime::slot_accepts(slot, is_fuel, is_bucket, is_station_item)` pure rule with SLOT_FUEL and SLOT_CHARGE constants; three unit tests red first forwarded (27 passed, 3 failed), then green. Unit total 30 passed. Runtime.rs changes are additive only.
+- `StationMenuPart` MenuPart in station.rs answering may_place for this menu's two slots from burn_time, cooking_fuel component presence, bucket id, and station-item identity; registered via `registrar.menu_part` in lib.rs. Tick refusal for automation-inserted items is unchanged.
+- Version bumped 0.2.3 to 0.2.4 after verifying 0.2.4 unused on registry main. Package: **0.2.4, 54,023 B, sha256 `c8730ea902c7c38a02b5a15cea5a50b41bf6d8ee62a82b7d510e7c6e6ab1287d`**, 32 entries, rebuilt byte-identical twice forwarded. Before: 0.2.3, 52,351 B, sha256 `ba8db84c2e5782d12bb96530dfa3157aeb43910d1298f345cafdf87791497299`.
+
+### In-game proof (leg J, same run as A-I and CONTROL)
+
+Evidence `ports/_shared/evidence/charginggadgets/insert-rules/e2e-default.log`, PASS plus EXIT:0, on a game built by the released launcher 0.2.110 with no override. Through the menu path on leg I's fresh station: dirt clicked into the charge slot is refused (parsed info charge empty, dirt count still 1 in inventory, buffer 0); stone clicked into the fuel slot is refused (fuel empty, buffer still 0 after 20 ticks); a bucket is accepted into the fuel slot and taken back out; coal clicked into the fuel slot is accepted and burns to exactly 20000 FE with the fuel slot empty. A-I values are unchanged in the same run, including the break-FE readback at 500000. Counterfactual `e2e-selftest-insert.log`: `SELFTEST_INSERT=1` (also armed by SELFTEST=1) expects 19375 after the coal burn and fails with `FAIL: the station holds 20000 FE, expected 19375` plus EXIT:1, after both refusals pass in the same run. Three earlier attempts are kept named (coal slot assertion raced burn consumption; assertions were corrected, never weakened).
+
+Coverage: per-slot menu insert rules are now `tested` (leg J). Deviation 4 is closed for the menu path as recorded above; deviations 2, 3 and 5-10 remain as recorded.
+
+### Ladder
+
+Forwarded first per step: test red then green 30 passed, clippy 0 warnings, fmt clean, builds forwarded twice byte-identical, check forwarded exit 0 for 0.2.4, fits forwarded full-hash exit 0, verify forwarded attempt failed on the remote relative path then local 1/1 exit 0. Launcher: forwarded attempt exit 127, then released 0.2.110 scoped-local exit 0 (no override line in the log), game `native-7ec3f5b-2fc155274e26` with charginggadgets 0.2.4 and nothing left out. E2E forwarded attempts exit 127 for both legs; proof legs scoped-local on the released-launcher game.
+
+### Changelog for 0.2.4
+
+The charging station menu now enforces upstream's per-slot insert rules: the fuel slot takes only smelting fuel or a bucket, and the charge slot takes only the station item itself, so dirt, stone and coal can no longer be seated in the wrong slot through the menu. Breaking, burning, charging and all other behaviour are unchanged and re-proven in game in the same run.
+
+### Next slice
+
+The GUI texture and bars (deviation 3): upstream draws the carried charging_station.png panel with energy and burn bars, while the port's menu uses the plain panel with numeric readouts. Gate first whether the pin's screen draw surface can blit the carried GUI texture (or an equivalent texture region) from a native mod at 7ec3f5b, then a client-half slice with an offscreen screenshot assertion: open the station menu in a charged, burning state and assert the rendered frame shows the GUI background and a fill level matching the parsed FE and burn counter, against an empty-station differential; a SELFTEST flip of the expected fill must FAIL EXIT:1. If no texture blit surface exists, close as blocked with the exact missing symbol and keep deviation 3.

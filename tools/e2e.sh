@@ -46,10 +46,17 @@
 #     (parsed from the Inventory data line), and placing that drop back
 #     restores exactly that FE; a fresh item's station reads exactly 0 FE.
 #
+#  J  per-slot insert rules through the MENU path (offscreen launch, interact
+#     opens the station menu, click-slot places): dirt into the charge slot is
+#     refused (charge slot empty parsed, dirt unmoved), stone into the fuel
+#     slot is refused, coal into the fuel slot is accepted and burns exactly
+#     20,000 FE. The container-direct helper is not used here.
+#
 # SELFTEST=1 flips E's 20,000 assertion (it must FAIL), proving the scenario can
 # fail. SELFTEST_BREAK=1 (or SELFTEST=1) flips I's 500,000 expectation to
-# 499,375, so that run must FAIL at I naming the observed FE. KEEP=1 keeps the
-# scratch folder.
+# 499,375, so that run must FAIL at I naming the observed FE.
+# SELFTEST_INSERT=1 (or SELFTEST=1) flips J's burned-buffer expectation to
+# 19,375. KEEP=1 keeps the scratch folder.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${CG_DEBUG:-}" ] || set -x
@@ -116,7 +123,7 @@ launch() { # launch GAME [WORLD]
     rm -f "$SOCK"
     cd "$SCRATCH"
     "$CTL" --socket "$SOCK" launch \
-        --game "$game" --world "$world" --seed 20261105 --creative --headless \
+        --game "$game" --world "$world" --seed 20261105 --creative --offscreen \
         --wait --resources "$RES" >/dev/null
     ctl wait-ready 120
     ctl wait 40
@@ -477,4 +484,117 @@ else
 fi
 echo "  the re-placed station still holds $STATION FE (the drop carried it)"
 
-echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, and a broken charged station drops an item carrying its FE which placing back restores exactly"
+echo "== J: the menu takes only fuel into fuel and only the station item into charge =="
+# Leg I's fresh control station at z=-12 (buffer 0, slots empty) is the rig.
+info "$SX" 101 -12
+expect_station 0
+[ "$FUEL" = "empty" ] && [ "$CHARGE" = "empty" ] \
+    || fail "the J rig station is not empty: fuel=$FUEL charge=$CHARGE"
+
+open_station_menu() { # x y z
+    ctl command "execute in minecraft:the_end run tp @s $(($1 - 2)).5 $2 $3.5" >/dev/null
+    ctl wait 6 >/dev/null
+    ctl look-at-block "$1" "$2" "$3" up >/dev/null 2>&1 || true
+    ctl wait 2 >/dev/null
+    ctl interact "$1" "$2" "$3" >/dev/null || fail "the interact did not open the station menu"
+    ctl wait-for screen container --timeout 10 >/dev/null \
+        || fail "the station did not open a menu (screen=$(ctl state | jq -r '.screen // ""'))"
+    echo "  menu screen slots: $(ctl screen | jq -c '[.slots[] | {slot, item, count}]')" >&2
+    local n
+    n=$(ctl screen | jq '[.slots[] | select(.slot >= 300)] | length')
+    [ "$n" = 2 ] || fail "the station menu shows $n machine slots, expected 2: $(ctl screen | jq -c '.slots')"
+    FUEL_SCREEN=$(ctl screen | jq -r '[.slots[] | select(.slot >= 300) | .slot] | sort | .[0]')
+    CHARGE_SCREEN=$(ctl screen | jq -r '[.slots[] | select(.slot >= 300) | .slot] | sort | .[1]')
+}
+
+menu_pick_and_click() { # target-screen-slot item
+    MENU_SRC=$(ctl screen | jq -r --arg i "$2" '[.slots[] | select(.slot < 300 and .item == $i) | .slot][0] // ""')
+    [ -n "$MENU_SRC" ] || fail "$2 is not in the inventory screen: $(ctl screen | jq -c '.slots')"
+    ctl click-slot "$MENU_SRC" >/dev/null || fail "cannot pick up $2 from slot $MENU_SRC"
+    ctl wait 2 >/dev/null
+    ctl click-slot "$1" >/dev/null || fail "cannot click $2 into slot $1"
+    ctl wait 2 >/dev/null
+}
+
+menu_put_back() {
+    ctl click-slot "$MENU_SRC" >/dev/null || true
+    ctl wait 2 >/dev/null
+    ctl close >/dev/null 2>&1 || true
+    ctl wait 4 >/dev/null
+}
+
+inv_count() { ctl inventory | jq --arg i "$1" '[.hotbar[], .main[] | select(.item == $i)] | length'; }
+
+# Dirt into the charge slot: refused; charge stays empty and the dirt unmoved.
+ctl command "item replace entity @s hotbar.0 with minecraft:dirt 1" >/dev/null
+ctl wait 4 >/dev/null
+open_station_menu "$SX" 101 -12
+menu_pick_and_click "$CHARGE_SCREEN" minecraft:dirt
+menu_put_back
+info "$SX" 101 -12
+[ "$CHARGE" = "empty" ] || fail "dirt entered the charge slot through the menu: charge=$CHARGE"
+expect_station 0
+[ "$(inv_count minecraft:dirt)" = 1 ] \
+    || fail "the dirt moved after the refused charge click: $(ctl inventory | jq -c '{hotbar,main}')"
+echo "  dirt refused by the charge slot: charge empty, dirt unmoved, buffer $STATION FE"
+
+# Stone into the fuel slot: refused (the differential against coal below).
+ctl command "item replace entity @s hotbar.0 with minecraft:stone 1" >/dev/null
+ctl wait 4 >/dev/null
+open_station_menu "$SX" 101 -12
+menu_pick_and_click "$FUEL_SCREEN" minecraft:stone
+menu_put_back
+info "$SX" 101 -12
+[ "$FUEL" = "empty" ] || fail "stone entered the fuel slot through the menu: fuel=$FUEL"
+expect_station 0
+[ "$(inv_count minecraft:stone)" = 1 ] \
+    || fail "the stone moved after the refused fuel click: $(ctl inventory | jq -c '{hotbar,main}')"
+ctl wait 20 >/dev/null
+info "$SX" 101 -12
+expect_station 0
+echo "  stone refused by the fuel slot: fuel empty, buffer still $STATION FE after 20 ticks"
+
+# Bucket into the fuel slot: upstream's insertItem always accepts a bucket.
+# (Also the discriminator for the coal leg below: the bucket clause is decided
+# by item id alone, coal by its burn time.)
+ctl command "item replace entity @s hotbar.0 with minecraft:bucket 1" >/dev/null
+ctl wait 4 >/dev/null
+open_station_menu "$SX" 101 -12
+menu_pick_and_click "$FUEL_SCREEN" minecraft:bucket
+[ "$(ctl screen | jq -r --argjson s "$FUEL_SCREEN" '.slots[] | select(.slot == $s) | .item // ""')" = "minecraft:bucket" ] \
+    || fail "the bucket did not land in the fuel slot through the menu: $(ctl screen | jq -c '.slots')"
+echo "  bucket accepted by the fuel slot through the menu"
+ctl click-slot "$FUEL_SCREEN" >/dev/null
+ctl wait 2 >/dev/null
+ctl click-slot "$MENU_SRC" >/dev/null
+ctl wait 2 >/dev/null
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+info "$SX" 101 -12
+[ "$FUEL" = "empty" ] || fail "the bucket did not come back out of the fuel slot: fuel=$FUEL"
+expect_station 0
+
+# Coal into the fuel slot: accepted through the menu and burns exactly one coal.
+ctl command "item replace entity @s hotbar.0 with minecraft:coal 1" >/dev/null
+ctl wait 4 >/dev/null
+open_station_menu "$SX" 101 -12
+menu_pick_and_click "$FUEL_SCREEN" minecraft:coal
+# A landed coal is consumed by the burn tick within a tick or two, so the
+# fuel slot reads empty again; the carried stack being empty right after the
+# click (and the exact 20,000 FE below) is the placement proof.
+[ "$(ctl menu | jq -r '.carried.item // ""')" = "" ] \
+    || fail "coal stayed on the cursor after the fuel click (refused): $(ctl menu | jq -c '.carried')"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+ctl wait 40 >/dev/null
+info "$SX" 101 -12
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_INSERT:-0}" = 1 ]; then
+    echo "(selftest-insert: asserting the burned buffer holds 19375)"
+    expect_station 19375
+else
+    expect_station 20000
+fi
+[ "$FUEL" = "empty" ] || fail "the coal was not consumed burning: fuel=$FUEL"
+echo "  coal accepted into the fuel slot through the menu and burned: buffer $STATION FE, fuel $FUEL"
+
+echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, and the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE"

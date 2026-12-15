@@ -45,6 +45,7 @@ impl Hooks for Mod {
         if let Err(error) = registrar.block_entity_part(&kind, station::StationPart) {
             context.refuse(&error.to_string());
         }
+        registrar.menu_part(station::MENU, station::StationMenuPart);
         let item = registrar.item_key(station::STATION);
         station::remember_item(item);
         registrar.item_part(item, station::StationItemPart);

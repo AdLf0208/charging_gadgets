@@ -1,6 +1,6 @@
 id = "charginggadgets"
 name = "Charging Gadgets"
-version = "0.2.3"
+version = "0.2.4"
 description = """A port of Charging Gadgets for Horizon, slice 1: the Charging Station. One block whose
 fuel slot burns a furnace fuel item into a 1,000,000 FE buffer (one coal is 32 steps of 625 FE,
 20,000 FE) and fills the item in its charge slot at up to 2,500 FE a tick through the item energy

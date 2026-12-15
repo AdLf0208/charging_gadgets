@@ -14,12 +14,14 @@ use mod_api::{
     self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
     BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, ClientHost, Component, ComponentId,
     Compound, EnergyHandler, Host, HostTransaction, ITEM_ENERGY, ItemComponentHandler, ItemKey,
-    ItemPart, ItemPlace, ItemResource, ItemStack, LevelSide, ModContainer, ModEnergyBuffer,
-    OnBlockPlacedByEvent, Registrar, Screen, ScreenDrawEvent, ScreenEvent, ServerHost, Tag, Text,
-    TooltipEvent, Transaction,
+    ItemPart, ItemPlace, ItemResource, ItemStack, LevelSide, MenuPart, MenuSlotRulesEvent,
+    ModContainer, ModEnergyBuffer, OnBlockPlacedByEvent, Registrar, Screen, ScreenDrawEvent,
+    ScreenEvent, ServerHost, Tag, Text, TooltipEvent, Transaction,
 };
 
-use crate::runtime::{CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, Station};
+use crate::runtime::{
+    CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, SLOT_CHARGE, SLOT_FUEL, Station, slot_accepts,
+};
 
 /// The station block and its item (`BlockRegistry.CHARGING_STATION`).
 pub(crate) const STATION: &str = "charginggadgets:charging_station";
@@ -54,6 +56,12 @@ const BLOCK_ENTITY_DATA: &str = "minecraft:block_entity_data";
 /// The block entity type id a carried payload names: the declared type
 /// (`block_entity_type("charging_station")`) in this mod's namespace.
 const STATION_TYPE_ID: &str = "charginggadgets:charging_station";
+
+/// `minecraft:cooking_fuel` as a component id, for presence reads.
+fn cooking_fuel() -> ComponentId {
+    ComponentId::new("minecraft:cooking_fuel")
+        .expect("`minecraft:cooking_fuel` is a namespaced component id")
+}
 
 /// `minecraft:custom_data` as the component the item's charge lives in.
 fn custom_data() -> ComponentId {
@@ -584,6 +592,39 @@ impl BlockEntityPart for StationPart {
         event
             .draw
             .text(&burn_text, [x + 66.0, y + 8.0], 0xFF404040, false);
+    }
+}
+
+/// The station menu's per-slot insert rules (`RestrictedSlot.mayPlace`):
+/// the fuel slot takes fuel (or a bucket) and the charge slot only the
+/// station item, the one item answering the item-energy capability here.
+/// Other menus and the player slots keep the engine's own answer.
+pub(crate) struct StationMenuPart;
+
+#[mod_api::horizon_part]
+impl MenuPart for StationMenuPart {
+    fn menu_slot_rules(&self, host: &dyn Host, event: &mut MenuSlotRulesEvent<'_>) {
+        if event.menu != MENU {
+            return;
+        }
+        if event.slot != SLOT_FUEL && event.slot != SLOT_CHARGE {
+            return;
+        }
+        let stack = event.stack;
+        // Fuel is read live from the answering host: its resolved burn time,
+        // or the cooking_fuel component's presence where resolving is not
+        // available (both reads measured working on the lent menu host).
+        let item_id = stack.item().id(host);
+        let is_fuel = burn_time(host, stack) > 0
+            || ItemResource::of(stack)
+                .value(host, &cooking_fuel())
+                .is_some();
+        event.may_place = slot_accepts(
+            event.slot,
+            is_fuel,
+            item_id == "minecraft:bucket",
+            is_station_item(stack),
+        );
     }
 }
 

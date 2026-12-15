@@ -181,6 +181,28 @@ pub fn info_permitted(permission: Option<u8>, distance: Option<f64>) -> bool {
     }
 }
 
+/// Upstream's slot indices (`ChargingStationTile.Slots`): fuel first, charge second.
+pub const SLOT_FUEL: usize = 0;
+/// Upstream's slot indices (`ChargingStationTile.Slots`): fuel first, charge second.
+pub const SLOT_CHARGE: usize = 1;
+
+/// Whether the named station slot takes a stack, upstream's per-slot rules
+/// (`ChargerItemHandler.insertItem` and `RestrictedSlot.mayPlace`): the fuel
+/// slot takes a smelting fuel (or a bucket, which upstream always accepts),
+/// the charge slot takes only an item answering the item-energy capability —
+/// in this game's ports that is the station item itself. Slots outside the
+/// station keep the engine's own answer. `is_fuel` is the caller's resolved
+/// smelting-fuel answer (burn time or fuel component; the menu lent host
+/// cannot resolve burn times, measured in game).
+#[must_use]
+pub fn slot_accepts(slot: usize, is_fuel: bool, is_bucket: bool, is_station_item: bool) -> bool {
+    match slot {
+        SLOT_FUEL => is_bucket || is_fuel,
+        SLOT_CHARGE => is_station_item,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +476,50 @@ mod tests {
             .room(),
             0
         );
+    }
+
+    #[test]
+    fn the_fuel_slot_takes_only_fuel_and_buckets() {
+        // Coal is a smelting fuel; a lava bucket is fuel and a bucket; an
+        // empty bucket is the explicit upstream exception (ChargerItemHandler
+        // insertItem) even with no burn time.
+        assert!(slot_accepts(SLOT_FUEL, true, false, false), "coal is fuel");
+        assert!(slot_accepts(SLOT_FUEL, true, true, false), "lava bucket");
+        assert!(slot_accepts(SLOT_FUEL, false, true, false), "empty bucket");
+        assert!(
+            !slot_accepts(SLOT_FUEL, false, false, false),
+            "dirt is not fuel"
+        );
+        assert!(
+            !slot_accepts(SLOT_FUEL, false, false, true),
+            "a station item with no burn time is not fuel"
+        );
+    }
+
+    #[test]
+    fn the_charge_slot_takes_only_the_station_item() {
+        assert!(
+            slot_accepts(SLOT_CHARGE, false, false, true),
+            "the station item answers the item-energy capability"
+        );
+        assert!(
+            !slot_accepts(SLOT_CHARGE, false, false, false),
+            "dirt answers no item-energy capability"
+        );
+        assert!(
+            !slot_accepts(SLOT_CHARGE, true, false, false),
+            "coal burns but cannot be charged"
+        );
+        assert!(
+            !slot_accepts(SLOT_CHARGE, false, true, false),
+            "a bucket cannot be charged"
+        );
+    }
+
+    #[test]
+    fn slots_outside_the_station_keep_the_engines_answer() {
+        assert!(slot_accepts(2, false, false, false));
+        assert!(slot_accepts(36, false, false, false));
     }
 
     /// The review finding: `/charginggadgets info` reports a station's slots and the charged
