@@ -8,11 +8,13 @@
 //! insert-only buffer, the item's own buffer), that the saved compound reads
 //! back, the item's charge key, and the exact line `/charginggadgets info`
 //! prints.
+use std::sync::OnceLock;
+
 use mod_api::{
     self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, ClientHost, ComponentId, Compound,
-    EnergyHandler, Hand, Host, HostTransaction, ITEM_ENERGY, ItemComponentHandler, ItemPart,
-    ItemPlace, ItemResource, ItemStack, LevelSide, ModContainer, ModEnergyBuffer,
+    BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, ClientHost, Component, ComponentId,
+    Compound, EnergyHandler, Host, HostTransaction, ITEM_ENERGY, ItemComponentHandler, ItemKey,
+    ItemPart, ItemPlace, ItemResource, ItemStack, LevelSide, ModContainer, ModEnergyBuffer,
     OnBlockPlacedByEvent, Registrar, Screen, ScreenDrawEvent, ScreenEvent, ServerHost, Tag, Text,
     TooltipEvent, Transaction,
 };
@@ -50,6 +52,22 @@ fn custom_data() -> ComponentId {
 }
 
 /// The block entity type declared for the station, built in `Hooks::register`.
+/// The registry key of the station item, the one stack `charge_slot` may charge: the item is the
+/// only one with an `ITEM_ENERGY` capability, and the block entity is out of the world during its
+/// own tick, so the item's identity is the check (a stone in the charge slot must not be
+/// "charged" with the station's FE).
+static STATION_KEY: OnceLock<ItemKey> = OnceLock::new();
+
+/// Remember the station item's registry key; registration runs before any tick.
+pub(crate) fn remember_item(key: ItemKey) {
+    let _ = STATION_KEY.set(key);
+}
+
+/// Whether `stack` is this mod's station item.
+fn is_station_item(stack: &ItemStack) -> bool {
+    STATION_KEY.get().is_some_and(|key| stack.item() == *key)
+}
+
 pub(crate) fn declare(registrar: &mut dyn Registrar) -> BlockEntityTypeKey {
     registrar
         .block_entity_type(STATION_TYPE)
@@ -298,15 +316,57 @@ pub(crate) fn set_item_energy(
     fill_to(host, &place, target)
 }
 
-/// `/charginggadgets held <amount>`: the same for the item in the acting
-/// player's main hand (the harness's way to make a charged station item, as
-/// `/mininggadgets energy` does).
+/// `/charginggadgets held <amount>`: fill the station item in the acting player's main hand, the
+/// harness's way to make a charged station item. The hand's stack is edited as a whole
+/// (`ItemPlace::edit`, journaled in the transaction): the item capability's own exchange moves the
+/// stack out and back, which a command source's hand does not carry through at this pin.
 pub(crate) fn set_held_energy(host: &mut dyn ServerHost, player: u128, target: i32) -> Option<i32> {
-    let place = ItemPlace::PlayerHand {
-        player,
-        hand: Hand::Main,
-    };
-    fill_to(host, &place, target)
+    // The stack is rewritten through the player's own inventory slot: the same write a
+    // component edit of a carried item takes, and the one the in-game check can observe.
+    let held = host.player(player)?;
+    let slot = u32::try_from(held.selected_slot(host)?).ok()?;
+    let mut stack = held
+        .inventory_slots(host)?
+        .into_iter()
+        .find(|(at, _)| *at == slot)
+        .map(|(_, stack)| stack)?;
+    if !is_station_item(&stack) {
+        return None;
+    }
+    let stored = charge_stack(&mut stack, target.clamp(0, CAPACITY));
+    held.set_inventory_slot(host, slot, Some(stack)).ok()?;
+    Some(stored)
+}
+
+/// `minecraft:custom_data` as a component a stack can be handed (`ItemStack::set`), so the
+/// hand's stack is rewritten in place.
+struct CustomDataComponent;
+
+impl Component for CustomDataComponent {
+    type Value = Tag;
+
+    fn id(&self) -> &str {
+        CUSTOM_DATA
+    }
+
+    fn decode(&self, value: &Tag) -> Option<Tag> {
+        matches!(value, Tag::Compound(_)).then(|| value.clone())
+    }
+
+    fn encode(&self, value: Tag) -> Tag {
+        value
+    }
+}
+
+/// Set `stack`'s stored charge to `target` (never below what it holds), answering the charge it
+/// carries afterwards.
+fn charge_stack(stack: &mut ItemStack, target: i32) -> i32 {
+    let mut data = custom_data_of(stack).unwrap_or_default();
+    let held = item_energy_of(&data).clamp(0, CAPACITY);
+    let wanted = target.max(held).clamp(0, CAPACITY);
+    with_item_energy(&mut data, wanted);
+    let _ = stack.set(&CustomDataComponent, Tag::Compound(data));
+    wanted
 }
 
 /// Fill the item at `place` up to `target` FE, or `None` when it has no buffer.
@@ -505,6 +565,12 @@ fn charge_slot(station: &mut Station, slot: &mut Option<ItemStack>) {
     let Some(stack) = slot.as_ref() else {
         return;
     };
+    // Only the station item carries an energy buffer. Another item must not be charged: it would
+    // have no capability to read the FE back from, so the station's buffer would simply drain
+    // (the in-game check's G phase found a stone stack emptying it).
+    if !is_station_item(stack) {
+        return;
+    }
     let moved = station.charge_step(Some(ItemBuffer {
         energy: stack_charge(stack),
         capacity: CAPACITY,

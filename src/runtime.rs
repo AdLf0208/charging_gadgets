@@ -156,6 +156,31 @@ pub fn burn_steps(burn_time: u32) -> i32 {
     i32::try_from(burn_time / SMELTING_TICKS_PER_BURN_STEP).unwrap_or(i32::MAX)
 }
 
+/// `Commands.LEVEL_GAMEMASTERS`: an operator may read a station anywhere.
+pub const DIAGNOSTIC_PERMISSION: u8 = 2;
+
+/// The server's block-interaction reach, rounded up (4.5 blocks standing, 5 in creative). A
+/// readout within it is the ordinary interaction path: the distance the player could open
+/// the station's menu from.
+pub const INFO_REACH: f64 = 6.0;
+
+/// The refusal `/charginggadgets info` answers a source without reach or permission.
+pub const INFO_DENIED: &str =
+    "charginggadgets info: too far away; stand within 6 blocks of the station or ask an operator";
+
+/// Whether a source may read `/charginggadgets info`: an operator anywhere, everyone else
+/// only where they could open the station themselves. An unreadable distance is not close.
+#[must_use]
+pub fn info_permitted(permission: Option<u8>, distance: Option<f64>) -> bool {
+    match permission {
+        // No player behind the source: the console (and a command block) may read anywhere,
+        // as the vanilla data commands do.
+        None => true,
+        Some(level) if level >= DIAGNOSTIC_PERMISSION => true,
+        Some(_) => distance.is_some_and(|distance| distance.is_finite() && distance <= INFO_REACH),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +454,25 @@ mod tests {
             .room(),
             0
         );
+    }
+
+    /// The review finding: `/charginggadgets info` reports a station's slots and the charged
+    /// item's energy, so it is not a remote probe. A source with reach (or an operator's
+    /// permission) may read it; anyone else may not, and an unreadable distance is refused.
+    #[test]
+    fn the_station_readout_needs_reach_or_permission() {
+        assert!(
+            !info_permitted(Some(0), Some(INFO_REACH + 1.0)),
+            "far, no op"
+        );
+        assert!(info_permitted(Some(0), Some(INFO_REACH)), "at reach");
+        assert!(info_permitted(Some(0), Some(1.5)), "beside the station");
+        assert!(info_permitted(None, Some(1000.0)), "the console");
+        assert!(
+            info_permitted(Some(DIAGNOSTIC_PERMISSION), Some(500.0)),
+            "op"
+        );
+        assert!(!info_permitted(Some(0), None), "unreadable is refused");
+        assert!(!info_permitted(Some(1), Some(f64::NAN)), "not a distance");
     }
 }

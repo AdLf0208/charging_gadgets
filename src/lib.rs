@@ -19,7 +19,7 @@ use mod_api::{
     Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Text,
 };
 
-use crate::runtime::CAPACITY;
+use crate::runtime::{CAPACITY, INFO_DENIED};
 
 mod station;
 
@@ -45,6 +45,7 @@ impl Hooks for Mod {
             context.refuse(&error.to_string());
         }
         let item = registrar.item_key(station::STATION);
+        station::remember_item(item);
         registrar.item_part(item, station::StationItemPart);
         registrar.item_capability(&mod_api::ITEM_ENERGY, station::STATION, |_, place| {
             Some(Box::new(station::StationEnergy::new(place.clone())))
@@ -85,8 +86,31 @@ impl Hooks for Mod {
             _ => None,
         };
         let line = match (literals.as_slice(), pos, amount) {
-            (["charginggadgets", "info"], Some(pos), _) => station::info_line(host, pos)
-                .unwrap_or_else(|| format!("{pos:?} is not a charging station.")),
+            (["charginggadgets", "info"], Some(pos), _) => {
+                // The readout reports the station's slots and the charged item's energy, so
+                // it is not a remote probe: its source needs reach or an operator's
+                // permission (the review finding).
+                let (permission, distance) = match event.source {
+                    CommandSource::Player { player, .. } => {
+                        let permission = player.permission_level(&*host);
+                        let distance = player
+                            .entity()
+                            .distance_to_sqr(
+                                &*host,
+                                [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+                            )
+                            .map(f64::sqrt);
+                        (permission, distance)
+                    }
+                    _ => (None, None),
+                };
+                if !runtime::info_permitted(permission, distance) {
+                    let _ = host.commands().feedback(Text::literal(INFO_DENIED));
+                    return Flow::Cancel;
+                }
+                station::info_line(host, pos)
+                    .unwrap_or_else(|| format!("{pos:?} is not a charging station."))
+            }
             (["charginggadgets", "energy"], Some(pos), Some(amount)) => {
                 let amount = amount.clamp(0, CAPACITY);
                 match station::set_energy(host, pos, amount) {

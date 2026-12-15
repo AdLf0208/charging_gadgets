@@ -609,3 +609,110 @@ Files read and behaviour extracted: [`FINDINGS.md`](FINDINGS.md). The jar stays
 as licence evidence in `ports/_shared/licence-cache/charginggadgets-1.14.1.jar`
 (provenance: `ports/_shared/carry-work/charginggadgets/SOURCE.md`). Clean-room
 rewrite: no Java was copied or translated and no jar was decompiled.
+
+## Review fixes (2026-11-18 review, rebuilt 2026-11-19 at 0.2.1)
+
+Skills: superpowers/using-superpowers, systematic-debugging, test-driven-development, verification-before-completion; BeautifulRust/rust-best-practices, rust-port
+
+**Finding (`src/station.rs:213`, `src/lib.rs:60`).** `/charginggadgets info` remotely disclosed both
+slot contents and the charged item's energy at player-chosen coordinates, with no proximity or
+container-access check.
+
+**Fix.** `runtime::info_permitted(permission, distance)` (operator level 2, or the console, anywhere;
+everyone else within `INFO_REACH` = 6 blocks; an unreadable distance refused) is checked in the
+`info` arm before the read, and a refusal prints `INFO_DENIED`.
+
+**Test.** `runtime::tests::the_station_readout_needs_reach_or_permission` (red against an
+always-allowed stub).
+
+**Two port defects the in-game leg found (fixed here).**
+- **G** — a stone stack in the charge slot silently drained the station's buffer: `charge_slot`
+  charged any item, and a stone has no `ITEM_ENERGY` capability to read the FE back from, so the
+  station lost 2,500 FE a tick. `charge_slot` now charges only the station item
+  (`station::remember_item` records its `ItemKey` at registration; `is_station_item` checks it). G
+  failed before and passes now.
+- **H** — `/charginggadgets held` (a harness command) could not write the carried item: the
+  capability's `exchange` through a command source's hand committed nothing. It now rewrites the
+  selected inventory slot's stack directly (`set_held_energy` → `charge_stack` → `ItemStack::set` on
+  `minecraft:custom_data`). H failed before and passes now.
+
+**Ladder (0.2.1).** `cargo test` 25 passed · clippy `-D warnings` exit 0 · `fmt --check` exit 0 · two
+builds byte-identical · `check` exit 0 (`charginggadgets 0.2.1 …`) · `fits --build 0b14f8a` exit 0.
+
+**In game.** `launcher-game.sh run charginggadgets` → `PASS` + `E2E EXIT:0` (A–H); control →
+`FAIL: the station item did not register` + `EXIT:1`. Evidence:
+`ports/_shared/evidence/charginggadgets-e2e/`.
+
+**Package.** `charginggadgets.hmod` **50,340 B**, sha256
+`c7786f07cc38cde0c20a9bddc87a184a689d1f516ec441a588b320cf83d13b52`.
+
+## Re-cut to 7ec3f5b (version 0.2.2, 2026-12-15)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+Recut-only slice: frozen 0.2.1 at pin `0b14f8acfd97fa2c750e42795249dcc981178ca4` re-cut to campaign pin Horizon `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` + mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0` + launcher 0.2.109. No behaviour change; `src/` untouched (runtime carry-over).
+
+### Repin audit verdicts (measured first, logged before any edit)
+
+Evidence: `ports/_shared/evidence/charginggadgets/repin-7ec3f5b/repin-audit.log` plus the raw per-entry list `repin-audit-raw2.log`. Queue check first: local slots 5/5 running, 8 waiting, no charginggadgets orphan lease; compile steps forwarded first (Tier R).
+
+- Section deltas, top-level surface ids: 0b14f8a to 11cd443 hooks 749 to 819, traits 215 to 231, handles 1765 to 1930, functions 63 to 68, types 1647 to 1834, behaviours 2 to 3, zero removals. 11cd443 to 7ec3f5b hooks 819 to 854, traits 231 to 244, handles 1930 to 2031, functions 68 to 70, types 1834 to 1934, zero removals. Direct 0b14f8a to 7ec3f5b also zero removals in every section.
+- Frozen uses.json (379 entries: assoc 1, capability 2, handle 94, hook 35, macro 2, method 42, part 5, trait 27, type 171): **379 of 379 present at 7ec3f5b with identical hashes**, 0 missing, 0 changed. Expanded index includes nested fields, methods and variants from surface.json.
+- Used traits: every trait hash identical across both jumps; 0 methods removed and 0 signatures changed in every used trait; additions only (Hooks plus 95 methods across the two jumps, DrawContext plus 14, others 0 to 4).
+- Enumerated breaking subset at 7ec3f5b, touched or not: `entity_inside` not touched; `living_breathe` air and max fields not touched; `server_list_ping` address version 2 not touched; `Block.scaffolding_collision` not used directly (indirect content Block only: type Block hash and Block.new identical, compile and e2e are the proof); `Block.attachment_direction` not touched; `GeneralEntityCategory` variants not touched; `SceneBlock.light` not touched; `SpecialModelPart.item_transform` not touched; PoseOp Rotate not touched; Datapack List and Object kinds not touched.
+- Registry main verified via the GitLab raw entry at the gate: owners AdLf0208 (ours, Update route), kind native-mod, only version 0.2.1 published with sha256 c7786f07cc38cde0c20a9bddc87a184a689d1f516ec441a588b320cf83d13b52. Version 0.2.2 was unused.
+- Verdict: runtime carry-over, no glue deviation forced. Manifest flip recorded below; rebuild and in-game run are the compile proof.
+
+### Adaptations (recorded deviations, no behaviour change)
+
+1. `horizon-mod.toml`: version 0.2.1 to 0.2.2 and `[native] horizon` 0b14f8acfd97fa2c750e42795249dcc981178ca4 to 7ec3f5b46c2cd06bff377e8080bffef3e7edff19. Mixins pin unchanged, game 26.3 and api 0.2 unchanged.
+2. `Cargo.toml`: version 0.2.1 to 0.2.2 to match (identity remains horizon-mod.toml).
+3. `tools/e2e.sh`: default CTL path horizon-11cd443 to horizon-7ec3f5b shared ctl (stale pin copy). The launcher-game env exports still override CTL, GAME and the control game at run time; the control game is passed as PLAIN_GAME from CONTROL_GAME.
+4. Stale `.horizon/sdk` (0b14f8a copy) deleted and re-seeded from the shared 7ec3f5b SDK cache (`ports/_shared/sdk/7ec3f5b/crates`, byte-identical to a healthy port SDK slice) after two forwarded test attempts failed on the absent remote SDK slice; the forwarded build materialised the SDK remotely and the seeded local slice then synced. No source file changed.
+5. `tools/e2e.sh` `fail()` and `on_error()` re-echo their FAIL line after dumping the game log, so the verdict stays in the log tail the slice checker reads. Assertions unchanged; the first SELFTEST run at this pin already failed with the exact expected line before this harness tidy, and the re-run after it failed identically.
+
+### Package (before and after)
+
+- Before (frozen): **0.2.1, 50,340 B, sha256 `c7786f07cc38cde0c20a9bddc87a184a689d1f516ec441a588b320cf83d13b52`**, 32 entries, at 0b14f8a.
+- After: **0.2.2, 50,338 B, sha256 `c3aaf401567eea761ead79fabc6fa14ebda6c3f1a357f373d808caff54e49a17`**, 32 entries, at 7ec3f5b. Rebuilt byte-identical twice forwarded (plus a third matching forwarded build), cmp clean, sha equal. Delivered at `ports/charginggadgets/charginggadgets.hmod`.
+
+### Ladder (forwarded first; queue named per step)
+
+Queue at decisions: local 5/5 running with 6 to 17 waiting throughout, so every compile step forwarded with BUILD_LOCAL unset and bare PATH tools.
+
+- Unit: forwarded attempts 1 and 2 failed EXIT:101 on the absent remote `.horizon/sdk` slice (logged `sdk-test-forwarded.log`); after SDK seeding the exact step forwarded green: **25 passed, 0 failed** (`sdk-test.log`, refreshed to top-level evidence).
+- Clippy forwarded exit 0, 0 warnings (`sdk-clippy.log`). Fmt forwarded exit 0 (`sdk-fmt.log`).
+- Package builds forwarded exit 0 (`sdk-build-forwarded1.log`, `sdk-build1.log`, `sdk-build2.log`, all the same sha).
+- Check forwarded exit 0: `charginggadgets 0.2.2 (native-mod, format native-1/7ec3f5b46c2cd06bff377e8080bffef3e7edff19/e59da9094f0c2fdda6c627fe9eff22dec6a906f0, for 26.3)`, 50338 bytes (`sdk-check.log`).
+- Fits forwarded exit 0 with the full hash: `7ec3f5b made for` (`sdk-fits.log`).
+- Verify: forwarded attempt failed EXIT:2 on the remote relative path (`sdk-verify-forwarded.log`); local `verify-sdk-package.py charginggadgets` **1/1 EXIT:0** with the 25-test line (`sdk-verify.log`).
+- Launcher game build: forwarded attempt EXIT:127 (remote relative-path class, `launcher-build-forwarded.log`); scoped-local with `HORIZON_LAUNCHER_OVERRIDE` pointing at `ports/_shared/bin/launcher-pinbuilt-7ec3f5b/horizon-launcher` exit 0 (`launcher-build.log`, override line present). Export verified: `native-7ec3f5b-dc2a9e3a7814`, native-mods.json mods charginggadgets 0.2.2 at 7ec3f5b, left_out empty.
+
+### In-game proof on the new bytes (full existing scenario, re-proven)
+
+Game from the pin-built launcher export above; logs in `ports/_shared/evidence/charginggadgets/repin-7ec3f5b/` with copies in `charginggadgets-e2e/`. Forwarded e2e attempts for both legs logged EXIT:127 (`fwd-e2e-attempt.log`, `fwd-selftest-attempt.log`, plus `fwd-selftest-attempt2.log` after the harness verdict tidy in adaptation 5); proof legs scoped-local per the brief pin-upgrade route.
+
+Default leg `e2e-default.log` **PASS + EXIT:0**, every leg parsed exact:
+
+- Control (plain game, harness CONTROL leg): no station item before or after (counts 0 to 0), setblock leaves `minecraft:air`, no `/charginggadgets` reply. Unknown-id refusal parsed, not just absence of error text.
+- A: placed station reads `0/1000000 FE`, block `charginggadgets:charging_station`.
+- B: dirt in fuel slot, still 0 FE after 40 ticks, fuel `minecraft:dirt x1` kept.
+- C: charge item in empty station, buffer present, item 0 FE after 40 ticks.
+- D: item 999000 set, station full, item stops at `1000000/1000000`, station at 999000 FE (debited exactly 1000, stable).
+- E: one coal gives exactly 20000 FE, counter 0/0.
+- E2: three coals with a discharged item: station 0 FE + item 60000 FE = 60000 FE conserved.
+- F: 76 ticks, item 35000 to 225000 (+190000), station 965000 to 775000 (-190000): exactly 2500 FE a tick with conservation (the harness asserts gain equals 2500 times the parsed tick delta and spent equals gain).
+- G: stone in charge slot, no buffer, station still holds 10000 FE after 40 ticks.
+- H: held reply `999000/1000000 FE`, placed block at z 12 reads 999000 FE.
+
+Counterfactual `e2e-selftest.log`: `SELFTEST=1` flips E to expect 19375, actual 20000, so **FAIL + EXIT:1** with the exact line `FAIL: the station holds 20000 FE, expected 19375`.
+
+Coverage rows are unchanged from the 0.2.1 record: the same families (block and item registration, fuel burn, charge slot, menu data, harness commands info/energy/item/held, charged-item placement) are re-proven above on the new bytes; the ten recorded deviations and gaps below (breaking loses FE, GUI texture and bars, per-slot insert rules, config, particles and sounds, block-to-block transfer exercise, advancement, component and item-group carry) remain not ported and are not claimed by this slice. No family was added or dropped by the re-cut.
+
+### Changelog for 0.2.2
+
+Re-cut of 0.2.1 from retired pin 0b14f8a to Horizon 7ec3f5b with launcher 0.2.109, same version sequence bumped to 0.2.2. No behaviour change: the charging station, its 1000000 FE buffer, one coal as 32 steps of 625 FE, the 2500 FE a tick charge with conservation, the two-slot menu readout, the item charge in its tooltip and placement, and the harness commands are byte-for-byte the same logic, re-proven in game on the new package including the plain-game control and the SELFTEST counterfactual.
+
+### Next slice
+
+Breaking the station keeps its FE (deviation 1 in the gaps list above). Gap line: "Breaking the station loses its FE. Upstream getDrops puts the stored energy on the dropped item; the pin has no loot-function hook for a mod block drops, so the drop is the plain block item." ARCHITECTURE section 3 now records the proven route: `Hooks::block_drops` writes the block entity saved compound onto the dropped stack as vanilla `minecraft:block_entity_data`. Fits the machines tier (block entity plus drops, no new surface beyond the block_drops hook, whose presence at 7ec3f5b must be gated first). Concrete assertion: place a station, set it to 500000 FE with `/charginggadgets energy`, break it in survival, place the dropped item again, and assert the parsed `/charginggadgets info` reply reads 500000/1000000 FE while a fresh uncharged item placed beside it reads 0; `SELFTEST=1` expecting 499375 must FAIL EXIT:1.
