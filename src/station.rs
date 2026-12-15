@@ -46,6 +46,15 @@ const KEY_MAX_BURN: &str = "maxburn";
 const CUSTOM_DATA: &str = "minecraft:custom_data";
 const ITEM_ENERGY_KEY: &str = "horizon_energy";
 
+/// The vanilla component that moves a block entity's saved data on its item
+/// (`BlockEntity.applyComponentsFromItemStack`); its payload `id` must name the
+/// declared block entity type or placement ignores it.
+const BLOCK_ENTITY_DATA: &str = "minecraft:block_entity_data";
+
+/// The block entity type id a carried payload names: the declared type
+/// (`block_entity_type("charging_station")`) in this mod's namespace.
+const STATION_TYPE_ID: &str = "charginggadgets:charging_station";
+
 /// `minecraft:custom_data` as the component the item's charge lives in.
 fn custom_data() -> ComponentId {
     ComponentId::new(CUSTOM_DATA).expect("`minecraft:custom_data` is a namespaced component id")
@@ -61,6 +70,12 @@ static STATION_KEY: OnceLock<ItemKey> = OnceLock::new();
 /// Remember the station item's registry key; registration runs before any tick.
 pub(crate) fn remember_item(key: ItemKey) {
     let _ = STATION_KEY.set(key);
+}
+
+/// The station item's registry key, resolved at registration for `block_drops`
+/// (which has no game host to look it up with).
+pub(crate) fn station_item() -> Option<ItemKey> {
+    STATION_KEY.get().cloned()
 }
 
 /// Whether `stack` is this mod's station item.
@@ -170,6 +185,29 @@ pub(crate) fn with_item_energy(data: &mut Compound, energy: i32) {
     } else {
         data.remove(&ITEM_ENERGY_KEY.into());
     }
+}
+
+/// The component patch a broken station's drop carries: upstream's `getDrops`
+/// puts only the stored FE on the dropped station item (its `energy` component),
+/// and placement fills the new block from it. The patch carries that FE both as
+/// vanilla `minecraft:block_entity_data` (`{id, energy}` only — never the burn
+/// counter, whose fuel slot spilled) and as this item's `custom_data` charge,
+/// the same value through both carriers; placement merges are absolute-set
+/// clamped, so the two never add. An empty station's drop carries nothing.
+pub(crate) fn drop_patch(energy: i32) -> Compound {
+    let energy = energy.clamp(0, CAPACITY);
+    if energy == 0 {
+        return Compound::new();
+    }
+    let mut payload = Compound::new();
+    payload.insert("id".into(), Tag::String(STATION_TYPE_ID.into()));
+    payload.insert(KEY_ENERGY.into(), Tag::Int(energy));
+    let mut data = Compound::new();
+    with_item_energy(&mut data, energy);
+    let mut patch = Compound::new();
+    patch.insert(BLOCK_ENTITY_DATA.into(), Tag::Compound(payload));
+    patch.insert(CUSTOM_DATA.into(), Tag::Compound(data));
+    patch
 }
 
 /// What `/charginggadgets info` prints about one block entity.
@@ -848,6 +886,55 @@ mod tests {
                 .starts_with("Charging Station at [202, 101, 0]: 20000/1000000 FE, burning 0/0 steps, fuel minecraft:coal x3, charge "),
             "a loaded fuel slot prints its item and count"
         );
+    }
+
+    #[test]
+    fn a_broken_station_drop_carries_only_its_fe() {
+        let patch = Tag::Compound(drop_patch(500_000));
+        let Some(Tag::Compound(payload)) = patch.get(BLOCK_ENTITY_DATA) else {
+            panic!("the drop carries no block_entity_data: {patch:?}");
+        };
+        let payload = Tag::Compound(payload.clone());
+        assert_eq!(
+            payload.get("id"),
+            Some(&Tag::String(STATION_TYPE_ID.into())),
+            "the payload names this station's block entity type"
+        );
+        assert_eq!(
+            payload.get(KEY_ENERGY),
+            Some(&Tag::Int(500_000)),
+            "the payload carries exactly the stored FE"
+        );
+        assert!(
+            payload.get(KEY_COUNTER).is_none() && payload.get(KEY_MAX_BURN).is_none(),
+            "upstream carries only FE: no burn counter rides the drop (its fuel slot spilled)"
+        );
+        let Some(Tag::Compound(data)) = patch.get(CUSTOM_DATA) else {
+            panic!("the drop carries no custom_data charge: {patch:?}");
+        };
+        assert_eq!(
+            item_energy_of(data),
+            500_000,
+            "the item's own charge key carries the same FE for tooltip and placement"
+        );
+    }
+
+    #[test]
+    fn a_broken_station_drop_patch_clamps_and_empty_carries_nothing() {
+        let over = Tag::Compound(drop_patch(CAPACITY + 500_000));
+        let Some(Tag::Compound(payload)) = over.get(BLOCK_ENTITY_DATA) else {
+            panic!("an over-capacity drop carries nothing: {over:?}");
+        };
+        assert_eq!(
+            Tag::Compound(payload.clone()).get(KEY_ENERGY),
+            Some(&Tag::Int(CAPACITY)),
+            "carried FE clamps to the buffer capacity"
+        );
+        assert!(
+            drop_patch(0).is_empty(),
+            "an empty station's drop carries no components"
+        );
+        assert!(drop_patch(-5).is_empty(), "a negative read carries nothing");
     }
 
     #[test]

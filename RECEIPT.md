@@ -1,11 +1,11 @@
-# Package receipt — charginggadgets 0.2.2
+# Package receipt — charginggadgets 0.2.3
 
 | field | value |
 |---|---|
-| version | `0.2.2` |
+| version | `0.2.3` |
 | file | `charginggadgets.hmod` |
-| bytes | 50,338 |
-| sha256 | `c3aaf401567eea761ead79fabc6fa14ebda6c3f1a357f373d808caff54e49a17` |
+| bytes | 52,351 |
+| sha256 | `ba8db84c2e5782d12bb96530dfa3157aeb43910d1298f345cafdf87791497299` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `7ec3f5b46c2cd06bff377e8080bffef3e7edff19` |

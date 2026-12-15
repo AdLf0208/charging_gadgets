@@ -42,8 +42,14 @@
 # client; with PLAIN_GAME unset the leg is skipped with a note (CONTROL=0 does
 # the same).
 #
+#  I  breaking a charged station in survival: its drop item carries the FE
+#     (parsed from the Inventory data line), and placing that drop back
+#     restores exactly that FE; a fresh item's station reads exactly 0 FE.
+#
 # SELFTEST=1 flips E's 20,000 assertion (it must FAIL), proving the scenario can
-# fail. KEEP=1 keeps the scratch folder.
+# fail. SELFTEST_BREAK=1 (or SELFTEST=1) flips I's 500,000 expectation to
+# 499,375, so that run must FAIL at I naming the observed FE. KEEP=1 keeps the
+# scratch folder.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${CG_DEBUG:-}" ] || set -x
@@ -380,4 +386,95 @@ info "$SX" 101 12
 expect_station 999000
 echo "  the placed block took the item's $STATION FE (upstream's keep-on-place)"
 
-echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, and a charged item fills the block it is placed as"
+echo "== I: breaking a charged station carries its FE on the drop =="
+# Fresh-item control first (creative): a station from a fresh item reads exactly 0 FE.
+place_station "$SX" 101 -12
+info "$SX" 101 -12
+expect_station 0
+echo "  fresh control station at z=-12: $STATION FE (distinct from the carried drop below)"
+# The main station is H's station at z=12 (in the arena floor's z range): set it to exactly 500000 FE.
+say "charginggadgets energy $SX 101 12 500000"
+ctl wait 12 >/dev/null
+ENERGY_LINE=$(ctl messages 12 | jq -r '.chat[]' | grep -m1 '500000/1000000 FE' || true)
+[ -n "$ENERGY_LINE" ] || fail "the energy set reply did not contain 500000/1000000 FE: $ENERGY_LINE"
+echo "  $ENERGY_LINE" >&2
+info "$SX" 101 12
+expect_station 500000
+# Survival break with an iron pickaxe: loot drops only exist in survival.
+ctl command "gamemode survival" >/dev/null
+ctl wait 20 >/dev/null
+ctl command "clear @s" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run tp @s $((SX - 2)).5 101 12.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "item replace entity @s hotbar.0 with minecraft:iron_pickaxe 1" >/dev/null
+ctl wait 4 >/dev/null
+ctl select 1 >/dev/null
+ctl wait 2 >/dev/null
+ctl break "$SX" 101 12 >/dev/null || fail "ctl break at $SX,101,20 failed"
+ctl wait 10 >/dev/null
+[ "$(block_name "$SX" 101 12)" = "minecraft:air" ] \
+    || fail "the station at $SX,101,20 did not break (got '$(block_name "$SX" 101 12)')"
+ctl collect 8 >/dev/null 2>&1 || true
+ctl wait 10 >/dev/null
+if ! ctl inventory | jq -e '[.hotbar[], .main[] | select(.item == "charginggadgets:charging_station")] | length >= 1' >/dev/null; then
+    ctl command "execute in minecraft:the_end run tp @s $SX.5 101 12.5" >/dev/null
+    ctl wait 20 >/dev/null
+fi
+ctl inventory | jq -e '[.hotbar[], .main[] | select(.item == "charginggadgets:charging_station")] | length >= 1' >/dev/null \
+    || fail "the broken station's drop was not picked up: $(ctl inventory | jq -c '{hotbar,main}')"
+# Parsed drop readback: the Inventory NBT line carries the item's components.
+ctl command "data get entity @s Inventory" >/dev/null
+ctl wait 6 >/dev/null
+DROP_LINE=$(ctl messages 8 | jq -r '.chat[]' | grep -m1 'has the following entity data' || true)
+[ -n "$DROP_LINE" ] || fail "no inventory data reply for the picked-up drop: $(ctl messages 8 | jq -c '.chat')"
+echo "  $DROP_LINE" >&2
+DROP_FLAT=$(tr -d ' ' <<<"$DROP_LINE")
+case "$DROP_FLAT" in
+    *'id:"charginggadgets:charging_station"'*) ;;
+    *) fail "the drop line lacks the station item id: $DROP_LINE" ;;
+esac
+case "$DROP_FLAT" in
+    *'minecraft:block_entity_data'*'energy:500000'*) ;;
+    *) fail "the drop carries no block_entity_data energy:500000: $DROP_LINE" ;;
+esac
+case "$DROP_FLAT" in
+    *'horizon_energy:500000'*) ;;
+    *) fail "the drop carries no custom_data horizon_energy:500000: $DROP_LINE" ;;
+esac
+echo "  drop readback: station item carrying block_entity_data energy:500000 and horizon_energy:500000"
+ctl command "gamemode creative" >/dev/null
+ctl wait 10 >/dev/null
+# Hold the carried drop itself (never a fresh item replace) and place it back.
+if ! ctl inventory | jq -e '[.hotbar[] | select(.item == "charginggadgets:charging_station")] | length >= 1' >/dev/null; then
+    SLOT=$(ctl inventory | jq -r '[.main[] | select(.item == "charginggadgets:charging_station")][0].slot // empty')
+    [ -n "$SLOT" ] || fail "the carried drop is in no inventory slot: $(ctl inventory | jq -c '{hotbar,main}')"
+    ctl command "item replace entity @s hotbar.8 with minecraft:air" >/dev/null
+    ctl wait 4 >/dev/null
+    ctl command "item replace entity @s hotbar.8 from entity @s container.$SLOT" >/dev/null
+    ctl wait 6 >/dev/null
+    ctl select 9 >/dev/null
+    ctl wait 2 >/dev/null
+fi
+ctl inventory | jq -e '[.hotbar[] | select(.item == "charginggadgets:charging_station")] | length >= 1' >/dev/null \
+    || fail "the carried drop did not reach the hotbar: $(ctl inventory | jq -c '{hotbar,main}')"
+ctl command "execute in minecraft:the_end run tp @s $((SX - 2)).5 101 12.5" >/dev/null
+ctl wait 6 >/dev/null
+ctl select charginggadgets:charging_station >/dev/null 2>&1 || true
+ctl wait 2 >/dev/null
+ctl look-at-block "$SX" 100 12 up >/dev/null
+ctl wait 2 >/dev/null
+ctl place "$SX" 101 12 --item charginggadgets:charging_station >/dev/null
+ctl wait 6 >/dev/null
+[ "$(block_name "$SX" 101 12)" = "charginggadgets:charging_station" ] \
+    || fail "the carried drop did not place back at $SX,101,20 (got '$(block_name "$SX" 101 12)')"
+info "$SX" 101 12
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_BREAK:-0}" = 1 ]; then
+    echo "(selftest-break: asserting the restored station holds 499375)"
+    expect_station 499375
+else
+    expect_station 500000
+fi
+echo "  the re-placed station still holds $STATION FE (the drop carried it)"
+
+echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, and a broken charged station drops an item carrying its FE which placing back restores exactly"

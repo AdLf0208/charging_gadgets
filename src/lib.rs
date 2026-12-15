@@ -15,8 +15,9 @@
 //! embedded-content helper has no successor: one `.hmod` carries the content
 //! and the code, which is what that helper existed to work around.
 use mod_api::{
-    self, Command, CommandArgumentValue, CommandSource, Flow, Hooks, RegisterCommandsEvent,
-    Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Text,
+    self, BlockDropsEvent, Command, CommandArgumentValue, CommandSource, Flow, Hooks, LevelHost,
+    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Tag,
+    Text,
 };
 
 use crate::runtime::{CAPACITY, INFO_DENIED};
@@ -50,6 +51,40 @@ impl Hooks for Mod {
         registrar.item_capability(&mod_api::ITEM_ENERGY, station::STATION, |_, place| {
             Some(Box::new(station::StationEnergy::new(place.clone())))
         });
+    }
+
+    /// `BlockDropsEvent`: a broken station's own item carries its stored FE, so
+    /// placing the drop puts the charge back (upstream's `getDrops` sets its
+    /// `energy` component on the first station-item drop; here the FE rides as
+    /// vanilla `minecraft:block_entity_data` plus the item's charge key, the
+    /// same value through both). An empty station's drop carries nothing, and
+    /// the burn counter never rides: its fuel slot spilled on removal.
+    fn block_drops(&self, level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) -> Flow {
+        if level.state_block(event.state) != Some(station::STATION) {
+            return Flow::Continue;
+        }
+        let Some(entity) = event.block_entity else {
+            return Flow::Continue;
+        };
+        let Some(saved) = level.block_entity_data(entity) else {
+            return Flow::Continue;
+        };
+        let energy = station::read(&Tag::Compound(saved)).energy;
+        if energy <= 0 {
+            return Flow::Continue;
+        }
+        let Some(item) = station::station_item() else {
+            return Flow::Continue;
+        };
+        let patch = station::drop_patch(energy);
+        if let Some(drop) = event
+            .drops
+            .iter_mut()
+            .find(|drop| drop.stack.item() == item)
+        {
+            let _ = drop.stack.apply_components(&patch);
+        }
+        Flow::Continue
     }
 
     /// `/charginggadgets info|energy|item|held`: the harness controls the

@@ -563,10 +563,13 @@ suppression is needed anywhere in this crate.
 
 ## Deviations and gaps (slice 1)
 
-1. **Breaking the station loses its FE.** Upstream's `getDrops` puts the stored
-   energy on the dropped item; the pin has no loot-function hook for a mod
-   block's drops, so the drop is the plain block item. The two slots still spill
-   through the engine's container handling.
+1. **Breaking the station loses its FE — closed in the break-keeps-FE slice
+   (0.2.3).** Upstream's `getDrops` puts the stored energy on the dropped item;
+   the port now does the same through `Hooks::block_drops`: the first
+   station-item drop carries the FE as vanilla `minecraft:block_entity_data`
+   (`{id, energy}` only) plus the item's charge key, and placing the drop
+   restores exactly that FE (leg I). The two slots still spill through the
+   engine's container handling, and no burn counter rides the drop.
 2. **The block item's charge is a capability, not a private component.** It
    declares `Capabilities.Energy.ITEM`, so a station item can be charged like a
    battery (upstream's own station refuses it). Deliberate: it is the pin's form
@@ -716,3 +719,42 @@ Re-cut of 0.2.1 from retired pin 0b14f8a to Horizon 7ec3f5b with launcher 0.2.10
 ### Next slice
 
 Breaking the station keeps its FE (deviation 1 in the gaps list above). Gap line: "Breaking the station loses its FE. Upstream getDrops puts the stored energy on the dropped item; the pin has no loot-function hook for a mod block drops, so the drop is the plain block item." ARCHITECTURE section 3 now records the proven route: `Hooks::block_drops` writes the block entity saved compound onto the dropped stack as vanilla `minecraft:block_entity_data`. Fits the machines tier (block entity plus drops, no new surface beyond the block_drops hook, whose presence at 7ec3f5b must be gated first). Concrete assertion: place a station, set it to 500000 FE with `/charginggadgets energy`, break it in survival, place the dropped item again, and assert the parsed `/charginggadgets info` reply reads 500000/1000000 FE while a fresh uncharged item placed beside it reads 0; `SELFTEST=1` expecting 499375 must FAIL EXIT:1.
+
+## Breaking the station keeps its FE (version 0.2.3, 2026-12-15)
+
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+
+Gate first, logged before any edit in `ports/_shared/evidence/charginggadgets/breakkeepsfe/gate.log`. Queue check first: local 5/5 running, 14 waiting, no charginggadgets orphan lease; compile steps forwarded first, launcher/e2e proof legs scoped-local after logged forwarded attempts.
+
+### Gate cites
+
+Upstream (Charging Gadgets 1.14.1 at commit 5f6d7b63, fetched at the gate): `ChargingStationBlock.java:61` getDrops takes the BLOCK_ENTITY loot parameter at line 62, builds loot drops at line 64, and at line 70 sets `CGDataComponents.ENERGY` to the tile's stored energy on the first station-item drop. `CGDataComponents.java:16` is the persistent Integer component `charginggadgets:energy`. `ChargingStationItem.java:45` updateCustomBlockEntityTag at line 49 receives that component's FE into the placed block; line 37 is the tooltip read. `ChargingStationTile.java:167-169` saves the energy storage under the `energy` key. So upstream carries only the FE int on the drop; the slots spill separately through onRemove at `ChargingStationBlock.java:78`.
+
+Pin surfaces at 7ec3f5b, per part: `Hooks::block_drops` present (global listener, no BlockPart-scoped variant) with event fields dimension, pos, state, breaker, breaker_entity, block_entity, tool, drops, experience, cancelled; `LevelHost::block_entity_data` reads the removed block entity's saved compound through the event; `LevelHost::state_block` identifies the station; `ItemStack::apply_components` writes component patches on a drop stack. Vanilla placement merges a `minecraft:block_entity_data` payload into the new block entity before placement hooks when its id names the declared type (pin hook notes), which is the proven rftoolsutility route. The survival-break harness route is proven in rftoolsutility's e2e: gamemode survival, hold a pickaxe, ctl break, collect or step onto the drop, read components from the Inventory data line, place the carried item itself.
+
+One design constraint from upstream semantics: the payload must carry only `{id, energy}`. Cloning the whole saved compound would also carry counter and maxburn, and a restored positive counter over the spilled (empty) fuel slot would burn FE from nothing in burn_tick. Upstream carries only FE, and so does the port.
+
+### What landed
+
+- `station::drop_patch(energy)` builds the patch: `minecraft:block_entity_data` with `{id: charginggadgets:charging_station, energy}` clamped to capacity, plus `minecraft:custom_data` with the same FE under the item's existing charge key. Zero or negative carries nothing. The two carriers hold the same value and both placement merges are absolute-set clamped, so they never add; the custom_data carrier is the port's existing tooltip and place-restore path, the block_entity_data carrier is vanilla placement.
+- `Hooks::block_drops` in lib.rs: station state only, block entity data read through the event, FE from the existing saved-state reader, patch applied to the first station-item drop (upstream findFirst), and nothing written for an empty station.
+- TDD: two new station tests were red first forwarded (25 passed, 2 failed on the stub), then green. Unit total is now 27 passed. `src/runtime.rs` is untouched and byte-identical in the package.
+- Version bumped 0.2.2 to 0.2.3 in horizon-mod.toml and Cargo.toml after verifying 0.2.3 unused on registry main (owners AdLf0208). Package: **0.2.3, 52,351 B, sha256 `ba8db84c2e5782d12bb96530dfa3157aeb43910d1298f345cafdf87791497299`**, 32 entries, rebuilt byte-identical twice forwarded. Before this slice the frozen package was 0.2.2, 50,338 B, sha256 `c3aaf401567eea761ead79fabc6fa14ebda6c3f1a357f373d808caff54e49a17`.
+
+### In-game proof (leg I, same run as A-H and CONTROL)
+
+Evidence `ports/_shared/evidence/charginggadgets/breakkeepsfe/e2e-default.log`, PASS plus EXIT:0. Fresh control station at z=-12 reads exactly 0 FE. The H station at z=12 is set by `/charginggadgets energy` and its reply and info line both read `500000/1000000 FE`. In survival with an iron pickaxe the station breaks to air; the picked-up drop's Inventory data line reads, parsed exact: station item at Slot 1b with `minecraft:custom_data {horizon_energy: 500000}` and `minecraft:block_entity_data {id: "charginggadgets:charging_station", energy: 500000}`. Placing that carried drop back (never a fresh item) gives an info line reading `500000/1000000 FE, burning 0/0 steps`. A-H values are unchanged in the same run (one coal 20000 FE, conservation 60000, F gain equals 2500 times ticks, H 999000). Counterfactual `e2e-selftest-break.log`: `SELFTEST_BREAK=1` (also armed by SELFTEST=1) expects 499375 at leg I and fails with `FAIL: the station holds 500000 FE, expected 499375` plus EXIT:1, after A-H and the drop readback pass in the same run. Plain `SELFTEST=1` still fails at leg E as before. First default attempt failed on a harness defect (leg I positions z=16 and z=20 were outside the arena floor z -14..14, kept as `e2e-default-attempt1-arena-range.log`); the rerun with in-arena positions passed with assertions unchanged.
+
+Coverage: breaking-keeps-FE is now `tested` (leg I). Deviation 1 above is closed. Remaining deviations 2-10 are unchanged and not claimed here: the slots still spill on break (upstream does too), and no counter or maxburn rides the drop (upstream does not carry them either).
+
+### Ladder
+
+Forwarded first per step (local queue 5/5 with 14 waiting at decisions): test red then green 27 passed, clippy 0 warnings, fmt clean after one formatting fix, package builds forwarded twice byte-identical, check forwarded exit 0 for 0.2.3, fits forwarded with the full 7ec3f5b hash, verify forwarded attempt failed on the remote relative path then local 1/1 exit 0. Launcher: forwarded attempt exit 127, then scoped-local with the pin-built launcher override exit 0, game `native-7ec3f5b-c6653ea2d8da` with charginggadgets 0.2.3 and nothing left out. E2E forwarded attempts exit 127 for both legs; proof legs scoped-local behind the same override-built game.
+
+### Changelog for 0.2.3
+
+Breaking a charging station now keeps its FE on the dropped item: a station broken in survival drops its own item carrying the stored FE, and placing that item back restores exactly that FE with the burn counter reset, as upstream does. An empty station drops a plain item. All other behaviour is unchanged and re-proven in game in the same run.
+
+### Next slice
+
+Per-slot insert rules (deviation 4): upstream RestrictedSlot refuses a non-fuel item in slot 0 and a non-chargeable item in slot 1, while the port accepts both and refuses in the tick. Gate first whether a menu-slot-rules surface exists at 7ec3f5b that a native mod can name, and whether a ctl route reaches it (menu click path, not the container helper which bypasses menus). Concrete assertion if expressible: with a station open, attempt to place dirt into the charge slot through the menu click path and assert the parsed info line still shows the charge slot empty (or unchanged) and the dirt stack unmoved in the inventory, while coal into the fuel slot succeeds and burns; stone in the fuel slot is the differential; a SELFTEST flip of the charge-slot contents must FAIL EXIT:1. If no expressible route exists, close as blocked with the exact missing symbol and keep deviation 4.
