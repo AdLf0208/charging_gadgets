@@ -15,12 +15,13 @@
 //! embedded-content helper has no successor: one `.hmod` carries the content
 //! and the code, which is what that helper existed to work around.
 use mod_api::{
-    self, BlockDropsEvent, Command, CommandArgumentValue, CommandSource, Flow, Hooks, LevelHost,
-    RegisterCommandsEvent, Registrar, RegistrationContext, RunModCommandEvent, ServerHost, Tag,
-    Text,
+    self, BlockDropsEvent, Command, CommandArgumentValue, CommandSource, ComponentTypesEvent,
+    ConfigKind, ConfigLoadingEvent, ConfigReloadingEvent, Flow, Hooks, HostSide, LevelHost,
+    RegisterCommandsEvent, RegisterConfigsEvent, Registrar, RegistrationContext,
+    RunModCommandEvent, ServerHost, Tag, Text,
 };
 
-use crate::runtime::{CAPACITY, INFO_DENIED};
+use crate::runtime::INFO_DENIED;
 
 mod station;
 
@@ -48,10 +49,40 @@ impl Hooks for Mod {
         registrar.menu_part(station::MENU, station::StationMenuPart);
         let item = registrar.item_key(station::STATION);
         station::remember_item(item);
+        station::remember_bucket(registrar.item_key("minecraft:bucket"));
         registrar.item_part(item, station::StationItemPart);
-        registrar.item_capability(&mod_api::ITEM_ENERGY, station::STATION, |_, place| {
-            Some(Box::new(station::StationEnergy::new(place.clone())))
-        });
+    }
+
+    /// Register the typed charge component (`CGDataComponents.ENERGY`:
+    /// `charginggadgets:energy`, a persistent int) before content loads.
+    fn component_types(&self, _context: &RegistrationContext, event: &mut ComponentTypesEvent<'_>) {
+        event.types.push(station::ENERGY_COMPONENT.to_owned());
+    }
+
+    /// The server config (`Config.java`: `[general] chargerMaxEnergy`,
+    /// default 1,000,000): the game writes `charginggadgets-server.toml`
+    /// beside the world's `serverconfig/` copy when it is missing and hands
+    /// the text back at `config_loading`.
+    fn register_configs(&self, _host: HostSide, event: &mut RegisterConfigsEvent<'_>) {
+        event.configs.push(mod_api::Config::new(
+            "charginggadgets",
+            ConfigKind::Server,
+            runtime::DEFAULT_CONFIG_TEXT,
+        ));
+    }
+
+    fn config_loading(&self, _host: HostSide, event: &mut ConfigLoadingEvent<'_>) {
+        if event.config.mod_id == "charginggadgets" {
+            station::apply_config_text(&event.config.text);
+        }
+    }
+
+    /// A saved config file changed on disk: adopt its new capacity live, as
+    /// NeoForge's `ModConfigEvent.Reloading` does upstream.
+    fn config_reloading(&self, _host: HostSide, event: &mut ConfigReloadingEvent<'_>) {
+        if event.config.mod_id == "charginggadgets" {
+            station::apply_config_text(&event.config.text);
+        }
     }
 
     /// `BlockDropsEvent`: a broken station's own item carries its stored FE, so
@@ -106,6 +137,13 @@ impl Hooks for Mod {
         event
             .commands
             .push(Command::op("charginggadgets held <amount:integer>", 2));
+        event
+            .commands
+            .push(Command::new("charginggadgets advancement"));
+        event.commands.push(Command::op(
+            "charginggadgets insert <pos:block_pos> <amount:integer>",
+            2,
+        ));
     }
 
     /// The command bodies: the arguments are parsed and resolved by the
@@ -148,35 +186,56 @@ impl Hooks for Mod {
                     .unwrap_or_else(|| format!("{pos:?} is not a charging station."))
             }
             (["charginggadgets", "energy"], Some(pos), Some(amount)) => {
-                let amount = amount.clamp(0, CAPACITY);
+                let capacity = station::configured_capacity();
+                let amount = amount.clamp(0, capacity);
                 match station::set_energy(host, pos, amount) {
                     Some(after) => {
-                        format!("Charging Station at {pos:?}: {after}/{} FE.", CAPACITY)
+                        format!("Charging Station at {pos:?}: {after}/{capacity} FE.")
                     }
                     None => format!("{pos:?} is not a charging station."),
                 }
             }
             (["charginggadgets", "item"], Some(pos), Some(amount)) => {
-                let target = amount.clamp(0, CAPACITY);
+                let capacity = station::configured_capacity();
+                let target = amount.clamp(0, capacity);
                 match station::set_item_energy(host, pos, target) {
                     Some(energy) => format!(
-                        "Charging Station at {pos:?}: the charge slot holds {energy}/{} FE.",
-                        CAPACITY
+                        "Charging Station at {pos:?}: the charge slot holds {energy}/{capacity} FE."
                     ),
                     None => format!("{pos:?} has no chargeable item in its charge slot."),
                 }
             }
             (["charginggadgets", "held"], _, Some(amount)) => {
-                let target = amount.clamp(0, CAPACITY);
+                let capacity = station::configured_capacity();
+                let target = amount.clamp(0, capacity);
                 let player = match event.source {
                     CommandSource::Player { player, .. } => Some(player.uuid()),
                     _ => None,
                 };
                 match player.and_then(|player| station::set_held_energy(host, player, target)) {
                     Some(energy) => {
-                        format!("Charging Station held item: {energy}/{} FE.", CAPACITY)
+                        format!("Charging Station held item: {energy}/{capacity} FE.")
                     }
                     None => "Hold a Charging Station item first.".to_owned(),
+                }
+            }
+            (["charginggadgets", "insert"], Some(pos), Some(amount)) => {
+                let capacity = station::configured_capacity();
+                match station::insert_energy(host, pos, amount) {
+                    Some(accepted) => {
+                        format!("Charging Station at {pos:?}: inserted {accepted}/{capacity} FE.")
+                    }
+                    None => format!("{pos:?} is not a charging station."),
+                }
+            }
+            (["charginggadgets", "advancement"], _, _) => {
+                let player = match event.source {
+                    CommandSource::Player { player, .. } => Some(player.uuid()),
+                    _ => None,
+                };
+                match player.map(|player| station::advancement_line(host, player)) {
+                    Some(line) => line,
+                    None => format!("Advancement {}: unavailable", station::ADVANCEMENT_ID),
                 }
             }
             _ => return Flow::Continue,

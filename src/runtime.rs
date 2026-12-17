@@ -23,6 +23,35 @@ pub const SMELTING_TICKS_PER_BURN_STEP: u32 = 50;
 /// refused, `canExtract` is false upstream).
 pub const MAX_TRANSFER: i32 = 1_000_000;
 
+/// The server config file's default text (`Config.java`: `[general]`
+/// `chargerMaxEnergy`, default 1,000,000): what `register_configs` writes to
+/// `config/charginggadgets-server.toml` when the file is missing.
+pub const DEFAULT_CONFIG_TEXT: &str = "[general]\nchargerMaxEnergy = 1000000\n";
+
+/// The capacity a server config text carries: upstream's `chargerMaxEnergy`
+/// (range 0..`Integer.MAX_VALUE`), or [`CAPACITY`] when the key is missing or
+/// does not parse.
+#[must_use]
+pub fn parse_capacity(text: &str) -> i32 {
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "chargerMaxEnergy" {
+            continue;
+        }
+        let digits: String = value
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        return digits
+            .parse::<i64>()
+            .map_or(CAPACITY, |n| n.clamp(0, i64::from(i32::MAX)) as i32);
+    }
+    CAPACITY
+}
+
 /// The fuel slot, as `ChargingStationTile.initBurn` reads it: the next item's
 /// `getBurnTime(RecipeType.SMELTING)` without taking it, and the shrink (or
 /// crafting remainder) that takes one.
@@ -56,7 +85,7 @@ pub struct ItemBuffer {
 
 /// The station's saved state, under upstream's keys (`energy`, `counter`,
 /// `maxburn`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Station {
     /// Stored FE.
     pub energy: i32,
@@ -65,6 +94,21 @@ pub struct Station {
     pub counter: i32,
     /// Steps the last loaded fuel item gave; upstream's `maxburn`.
     pub max_burn: i32,
+    /// The buffer's size at read time: upstream reads `chargerMaxEnergy` when
+    /// the tile is constructed, so a configured capacity binds the station
+    /// (the saved compound carries no capacity of its own).
+    pub capacity: i32,
+}
+
+impl Default for Station {
+    fn default() -> Self {
+        Self {
+            energy: 0,
+            counter: 0,
+            max_burn: 0,
+            capacity: CAPACITY,
+        }
+    }
 }
 
 impl Station {
@@ -74,10 +118,16 @@ impl Station {
         Self::default()
     }
 
+    /// The buffer size, clamped to the config's 0..MAX range.
+    #[must_use]
+    pub fn cap(&self) -> i32 {
+        self.capacity.max(0)
+    }
+
     /// The FE the buffer can still take.
     #[must_use]
     pub fn room(&self) -> i32 {
-        CAPACITY.saturating_sub(self.energy).max(0)
+        self.cap().saturating_sub(self.energy).max(0)
     }
 
     /// `ChargingStationTile.tryBurn` + `burn` + `initBurn`, in one tick: add a
@@ -99,7 +149,7 @@ impl Station {
     /// `ChargingStationTile.burn`: one step of FE, one counter step, and the
     /// next item loaded when the counter runs out.
     fn burn_step(&mut self, fuel: &mut impl FuelSlot, tick: &mut BurnTick) {
-        self.energy = (self.energy + FE_PER_BURN_TICK).min(CAPACITY);
+        self.energy = (self.energy + FE_PER_BURN_TICK).min(self.cap());
         tick.added += FE_PER_BURN_TICK;
         self.counter -= 1;
         if self.counter == 0 {
@@ -146,7 +196,12 @@ impl Station {
     /// value), then the burning counter and the last fuel's step count.
     #[must_use]
     pub fn data_slots(&self) -> [i32; 4] {
-        [self.energy / 32, CAPACITY / 32, self.counter, self.max_burn]
+        [
+            self.energy / 32,
+            self.cap() / 32,
+            self.counter,
+            self.max_burn,
+        ]
     }
 }
 
@@ -203,6 +258,113 @@ pub fn slot_accepts(slot: usize, is_fuel: bool, is_bucket: bool, is_station_item
     }
 }
 
+/// Whether the save-format advancements JSON (`PlayerRef::advancements` at
+/// this pin: each started advancement's `criteria` dates and `done`) records
+/// `criterion` of advancement `id` as obtained. Absent advancement or
+/// criterion reads as not obtained.
+#[must_use]
+pub fn advancement_criterion_done(json: &str, id: &str, criterion: &str) -> bool {
+    let Some(entry) = advancement_entry(json, id) else {
+        return false;
+    };
+    json_value_is_string(entry, criterion)
+}
+
+/// Whether the save-format advancements JSON records advancement `id` done.
+#[must_use]
+pub fn advancement_done(json: &str, id: &str) -> bool {
+    let Some(entry) = advancement_entry(json, id) else {
+        return false;
+    };
+    json_value_is_true(entry, "done")
+}
+
+/// The `{...}` object saved for advancement `id` in the advancements JSON:
+/// the entry's own brace-balanced slice, so a criterion or `done` belonging
+/// to another advancement cannot be read as this one's.
+fn advancement_entry<'a>(json: &'a str, id: &str) -> Option<&'a str> {
+    let needle = format!("\"{id}\":");
+    let mut i = json.find(&needle)? + needle.len();
+    let bytes = json.as_bytes();
+    while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let start = i;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&json[start..=i]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `object` (a JSON object slice) maps `key` to a string value: the
+/// save format's criterion grant dates are strings.
+fn json_value_is_string(object: &str, key: &str) -> bool {
+    json_value_at(object, key).is_some_and(|at| object[at..].starts_with('"'))
+}
+
+/// Whether `object` maps `key` to the literal `true`.
+fn json_value_is_true(object: &str, key: &str) -> bool {
+    json_value_at(object, key).is_some_and(|at| object[at..].starts_with("true"))
+}
+
+/// The offset just past `"<key>":` (and any whitespace) in `object`, if the
+/// key is present as an object key.
+fn json_value_at(object: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let mut at = object.find(&needle)? + needle.len();
+    let bytes = object.as_bytes();
+    while bytes.get(at).is_some_and(|b| b.is_ascii_whitespace()) {
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b':') {
+        return None;
+    }
+    at += 1;
+    while bytes.get(at).is_some_and(|b| b.is_ascii_whitespace()) {
+        at += 1;
+    }
+    Some(at)
+}
+
+/// The charge a fill-to-`target` write stores in an item buffer: fill-only
+/// (never drains below what it holds), clamped to the buffer capacity and to
+/// one insert's maximum. This is the direct-write replacement for the old
+/// capability `insert` amount computation.
+#[must_use]
+pub fn fill_to_target(held: i32, target: i32, capacity: i32, max_insert: i32) -> i32 {
+    let held = held.clamp(0, capacity.max(0));
+    if target <= held {
+        return held;
+    }
+    let room = capacity.max(0) - held;
+    held + (target - held).clamp(0, room).min(max_insert.max(0))
+}
+
 /// Upstream's energy bar height in GUI pixels (`ChargingStationScreen`
 /// renderBg: `height = 70`).
 pub const ENERGY_BAR_HEIGHT: i32 = 70;
@@ -231,12 +393,70 @@ pub fn burn_bar_height(counter: i32, max_burn: i32) -> i32 {
     filled.clamp(0, i64::from(BURN_BAR_HEIGHT)) as i32
 }
 
+/// The signal a comparator beside the station reads: the vanilla container
+/// formula (`EnergyHandler::comparator_signal` at this pin, NeoForge's
+/// `getRedstoneSignalFromEnergyHandler`): 0 when empty (or the capacity is
+/// 0), else `1 + floor(14 * amount / capacity)`, clamped so a full buffer
+/// reads 15.
+#[must_use]
+pub fn comparator_signal(energy: i32, capacity: i32) -> i32 {
+    if energy <= 0 || capacity <= 0 {
+        return 0;
+    }
+    let amount = i64::from(energy).min(i64::from(capacity));
+    (1 + 14 * amount / i64::from(capacity)) as i32
+}
+
 /// The charge pool a charge-slot stack carries: upstream keeps one energy
 /// component for the whole stack, so any positive count reads the same pool
 /// (never per-item), and an empty stack carries nothing.
 #[must_use]
 pub fn stack_pool(count: u32, stored: i32) -> i32 {
     if count == 0 { 0 } else { stored.max(0) }
+}
+
+/// Upstream's `MagicHelpers.withSuffix`: plain below 1000, else one decimal
+/// at the largest 1000^(exp-1) suffix (k, M, G, T, P, E).
+#[must_use]
+pub fn with_suffix(count: i32) -> String {
+    if count < 1000 {
+        return count.to_string();
+    }
+    let mut divisor: i64 = 1000;
+    let mut exp: usize = 1;
+    while i64::from(count) / divisor >= 1000 {
+        divisor *= 1000;
+        exp += 1;
+    }
+    let tenths = (i64::from(count) * 10 + divisor / 2) / divisor;
+    let suffix = "kMGTPE".as_bytes()[exp - 1] as char;
+    format!("{}.{}{}", tenths / 10, tenths % 10, suffix)
+}
+
+/// Upstream's `MagicHelpers.ticksInSeconds`: ticks/20 to one decimal,
+/// HALF_UP (the container's remaining value is counter steps, upstream's
+/// own unit quirk preserved).
+#[must_use]
+pub fn ticks_in_seconds(ticks: i32) -> String {
+    let tenths = ((i64::from(ticks.max(0)) + 1) / 2).max(0);
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+/// The energy-bar hover tooltip's two lines, upstream's forms: the energy
+/// line always, then the no-fuel line at counter 0 or the burn-time line.
+#[must_use]
+pub fn tooltip_lines(energy: i32, capacity: i32, counter: i32) -> (String, String) {
+    let line1 = format!(
+        "Energy: {}/{} FE",
+        with_suffix(energy),
+        with_suffix(capacity)
+    );
+    let line2 = if counter <= 0 {
+        "Fuel source empty".to_owned()
+    } else {
+        format!("Burn time left: {}s", ticks_in_seconds(counter))
+    };
+    (line1, line2)
 }
 
 #[cfg(test)]
@@ -280,6 +500,7 @@ mod tests {
     #[test]
     fn a_burn_tick_adds_625_fe_and_spends_one_step() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: 0,
             counter: 32,
             max_burn: 32,
@@ -335,6 +556,7 @@ mod tests {
     #[test]
     fn a_buffer_without_room_for_a_whole_tick_does_not_burn() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: CAPACITY - 624,
             counter: 32,
             max_burn: 32,
@@ -350,6 +572,7 @@ mod tests {
     #[test]
     fn a_full_buffer_never_takes_a_fuel_item() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: CAPACITY,
             counter: 0,
             max_burn: 0,
@@ -390,6 +613,7 @@ mod tests {
     #[test]
     fn a_charge_tick_moves_at_most_2500_fe() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: 100_000,
             counter: 0,
             max_burn: 0,
@@ -402,6 +626,7 @@ mod tests {
     #[test]
     fn a_charge_tick_stops_at_the_items_capacity() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: CAPACITY,
             counter: 0,
             max_burn: 0,
@@ -420,6 +645,7 @@ mod tests {
     #[test]
     fn a_charge_tick_stops_at_the_stations_energy() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: 3_000,
             counter: 0,
             max_burn: 0,
@@ -443,6 +669,7 @@ mod tests {
     #[test]
     fn the_items_own_limit_per_insert_caps_the_move() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: 100_000,
             counter: 0,
             max_burn: 0,
@@ -454,6 +681,7 @@ mod tests {
     #[test]
     fn an_item_without_a_buffer_takes_nothing() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: 5_000,
             counter: 0,
             max_burn: 0,
@@ -465,6 +693,7 @@ mod tests {
     #[test]
     fn an_item_holding_more_than_its_capacity_takes_nothing() {
         let mut station = Station {
+            capacity: CAPACITY,
             energy: 5_000,
             counter: 0,
             max_burn: 0,
@@ -476,6 +705,7 @@ mod tests {
     #[test]
     fn the_menu_data_slots_are_thirty_fe_units() {
         let station = Station {
+            capacity: CAPACITY,
             energy: 640,
             counter: 12,
             max_burn: 32,
@@ -498,6 +728,7 @@ mod tests {
         assert_eq!(Station::new().room(), CAPACITY);
         assert_eq!(
             Station {
+                capacity: CAPACITY,
                 energy: CAPACITY,
                 ..Station::new()
             }
@@ -506,6 +737,7 @@ mod tests {
         );
         assert_eq!(
             Station {
+                capacity: CAPACITY,
                 energy: CAPACITY + 1,
                 ..Station::new()
             }
@@ -625,6 +857,40 @@ mod tests {
         assert_eq!(stack_pool(2, 0), 0);
     }
 
+    #[test]
+    fn tooltip_text_follows_upstreams_suffix_and_seconds_forms() {
+        assert_eq!(with_suffix(0), "0");
+        assert_eq!(with_suffix(999), "999");
+        assert_eq!(with_suffix(1000), "1.0k");
+        assert_eq!(with_suffix(500_000), "500.0k");
+        assert_eq!(with_suffix(1_000_000), "1.0M");
+        assert_eq!(with_suffix(1_500_000), "1.5M");
+        assert_eq!(ticks_in_seconds(0), "0.0");
+        assert_eq!(ticks_in_seconds(12), "0.6");
+        assert_eq!(ticks_in_seconds(13), "0.7", "0.65 rounds half up");
+        assert_eq!(ticks_in_seconds(20), "1.0");
+        assert_eq!(ticks_in_seconds(25), "1.3", "1.25 rounds half up");
+        assert_eq!(
+            tooltip_lines(1_000_000, CAPACITY, 12),
+            (
+                "Energy: 1.0M/1.0M FE".to_owned(),
+                "Burn time left: 0.6s".to_owned()
+            )
+        );
+        assert_eq!(
+            tooltip_lines(0, CAPACITY, 0),
+            (
+                "Energy: 0/1.0M FE".to_owned(),
+                "Fuel source empty".to_owned()
+            )
+        );
+        assert_eq!(
+            tooltip_lines(500, CAPACITY, -1).1,
+            "Fuel source empty",
+            "a spent counter reads no fuel"
+        );
+    }
+
     /// The review finding: `/charginggadgets info` reports a station's slots and the charged
     /// item's energy, so it is not a remote probe. A source with reach (or an operator's
     /// permission) may read it; anyone else may not, and an unreadable distance is refused.
@@ -643,5 +909,165 @@ mod tests {
         );
         assert!(!info_permitted(Some(0), None), "unreadable is refused");
         assert!(!info_permitted(Some(1), Some(f64::NAN)), "not a distance");
+    }
+
+    #[test]
+    fn the_config_capacity_parses_upstreams_key_with_the_default_fallback() {
+        assert_eq!(parse_capacity(DEFAULT_CONFIG_TEXT), CAPACITY, "the default");
+        assert_eq!(
+            parse_capacity("[general]\nchargerMaxEnergy = 500000\n"),
+            500_000,
+            "a configured capacity"
+        );
+        assert_eq!(parse_capacity("[general]\nchargerMaxEnergy = 0\n"), 0);
+        assert_eq!(
+            parse_capacity("chargerMaxEnergy = -5\n"),
+            0,
+            "below the range clamps to 0"
+        );
+        assert_eq!(
+            parse_capacity("chargerMaxEnergy = 99999999999\n"),
+            i32::MAX,
+            "above the range clamps to Integer.MAX_VALUE"
+        );
+        assert_eq!(
+            parse_capacity(""),
+            CAPACITY,
+            "missing key keeps the default"
+        );
+        assert_eq!(
+            parse_capacity("chargerMaxEnergy = soon\n"),
+            CAPACITY,
+            "an unparsable value keeps the default"
+        );
+        assert_eq!(
+            parse_capacity("other = 500000\n"),
+            CAPACITY,
+            "another key is not ours"
+        );
+    }
+
+    #[test]
+    fn the_comparator_reads_the_vanilla_container_formula() {
+        assert_eq!(comparator_signal(0, CAPACITY), 0, "empty reads nothing");
+        assert_eq!(comparator_signal(1, CAPACITY), 1, "one FE still reads 1");
+        assert_eq!(
+            comparator_signal(500_000, CAPACITY),
+            8,
+            "half full: 1 + floor(14 * 500000 / 1000000)"
+        );
+        assert_eq!(comparator_signal(CAPACITY, CAPACITY), 15, "full reads 15");
+        assert_eq!(
+            comparator_signal(CAPACITY + 1, CAPACITY),
+            15,
+            "over capacity clamps to full"
+        );
+        assert_eq!(comparator_signal(-5, CAPACITY), 0, "negative reads empty");
+        assert_eq!(
+            comparator_signal(500_000, 0),
+            0,
+            "a zero capacity reads nothing"
+        );
+    }
+
+    #[test]
+    fn advancement_progress_reads_the_save_format_json() {
+        let json = r#"{"charginggadgets:recipes/redstone/charging_station":{"criteria":{"has_the_recipe":"2026-12-16 02:00:00 +0000"},"done":true},"minecraft:recipes/root":{"criteria":{},"done":false},"DataVersion":1}"#;
+        assert!(
+            advancement_criterion_done(
+                json,
+                "charginggadgets:recipes/redstone/charging_station",
+                "has_the_recipe"
+            ),
+            "the granted criterion reads obtained"
+        );
+        assert!(
+            !advancement_criterion_done(
+                json,
+                "charginggadgets:recipes/redstone/charging_station",
+                "has_diamonds"
+            ),
+            "an ungranted criterion of the same advancement does not"
+        );
+        assert!(
+            advancement_done(json, "charginggadgets:recipes/redstone/charging_station"),
+            "the advancement reads done"
+        );
+        assert!(
+            !advancement_done(json, "minecraft:recipes/root"),
+            "an unfinished advancement does not read done"
+        );
+        assert!(
+            !advancement_done(json, "charginggadgets:recipes/redstone/absent"),
+            "an absent advancement does not read done"
+        );
+        let partial = r#"{"charginggadgets:recipes/redstone/charging_station":{"criteria":{"has_diamonds":"2026-12-16 02:00:00 +0000"},"done":false}}"#;
+        assert!(
+            advancement_criterion_done(
+                partial,
+                "charginggadgets:recipes/redstone/charging_station",
+                "has_diamonds"
+            ),
+            "the diamond criterion reads obtained in a partial entry"
+        );
+        assert!(
+            !advancement_done(partial, "charginggadgets:recipes/redstone/charging_station"),
+            "a partial entry is not done"
+        );
+    }
+
+    #[test]
+    fn a_fill_to_target_only_fills_and_clamps() {
+        assert_eq!(
+            fill_to_target(0, 125_000, 500_000, MAX_TRANSFER),
+            125_000,
+            "an empty buffer fills to the target"
+        );
+        assert_eq!(
+            fill_to_target(100_000, 50_000, 500_000, MAX_TRANSFER),
+            100_000,
+            "a lower target never drains"
+        );
+        assert_eq!(
+            fill_to_target(0, 999_999, 500_000, MAX_TRANSFER),
+            500_000,
+            "the capacity clamps the fill"
+        );
+        assert_eq!(
+            fill_to_target(0, 500_000, 500_000, 300),
+            300,
+            "one insert's maximum clamps the fill"
+        );
+        assert_eq!(
+            fill_to_target(499_999, 500_000, 500_000, MAX_TRANSFER),
+            500_000,
+            "the last FE of room fills"
+        );
+    }
+
+    #[test]
+    fn a_station_at_a_configured_capacity_stops_there() {
+        let mut station = Station {
+            capacity: 1_250,
+            energy: 0,
+            counter: 0,
+            max_burn: 0,
+        };
+        assert_eq!(station.room(), 1_250);
+        assert_eq!(
+            station.data_slots()[1],
+            1_250 / 32,
+            "menu slot 1 is capacity/32"
+        );
+        let mut fuel = FakeFuel::of(&[1600]);
+        station.burn_tick(&mut fuel);
+        assert_eq!(station.energy, 625, "one burn step");
+        station.burn_tick(&mut fuel);
+        assert_eq!(
+            station.energy, 1_250,
+            "the burn stops at the configured capacity"
+        );
+        station.burn_tick(&mut fuel);
+        assert_eq!(station.energy, 1_250, "and stays there");
     }
 }

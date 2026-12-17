@@ -60,13 +60,37 @@
 #  L  a two-item charge stack (seated by menu merge): the tick charges the
 #     one stack pool at 2500 FE a tick until the station is drained, total
 #     conserved; a two-stone stack takes nothing.
-# SELFTEST_MULTI=1 flips L's moved-pool expectation. KEEP=1 keeps the scratch folder.
+# SELFTEST_MULTI=1 flips L's moved-pool expectation.
+#  N  the server config file: the game writes charginggadgets-server.toml
+#     with chargerMaxEnergy = 1000000 (the default control reads 1000000);
+#     rewriting it to 500000 is picked up by the config reload poll, and the
+#     parsed info capacity, the /energy full-fill clamp and a coal burn all
+#     stop at exactly 500000. SELFTEST_CONFIG=1 flips the expected capacity.
+#  M  the energy-bar hover tooltip: scroll-at parks the cursor over the bar
+#     on the frozen charged rig; tooltip box pixels present and the frame
+#     read-opened (vision quotes both lines); empty station shows the
+#     no-fuel form. SELFTEST_TOOLTIP=1 flips the charged expectation.
+#  U  the carried recipe crafts in a real 3x3 crafting table (tools/
+#     craft_check.py): one charging station from 4 iron ingots, 2 redstone,
+#     2 lapis and 1 coal block through the four carried c: tags, every
+#     ingredient consumed with an empty grid, and one non-member control per
+#     tag key leaves the result empty. SELFTEST_RECIPE=1 (or SELFTEST=1)
+#     flips the expected result count so the run must FAIL.
+#  V  the carried ko_kr/pt_br lang files: the station menu's title is the
+#     block's display name parsed span by span from the screen reply
+#     (block.charginggadgets.charging_station). en_us reads "Charging
+#     Station" (the differential), ko_kr reads its carried 충전소 and pt_br
+#     its carried Estação de Carregamento; a locale falling back to en_us
+#     fails the leg, and the title returns to English once en_us is set
+#     again. SELFTEST_LANG=1 (or SELFTEST=1) flips the ko_kr expectation to
+#     the English title so the run must FAIL.
+# KEEP=1 keeps the scratch folder.
 set -Eeuo pipefail
 export LC_ALL=C
 [ -z "${CG_DEBUG:-}" ] || set -x
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/charginggadgets
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 CTL=${CTL:-$CLONE/ports/_shared/bin/horizon-7ec3f5b/horizon-ctl}   # pin-matched shared ctl (7ec3f5b re-cut)
 GAME=${GAME:-}                       # a launcher build carrying this package
 PLAIN_GAME=${PLAIN_GAME:-}           # a launcher build without it, for the control leg
@@ -105,6 +129,14 @@ rm -f "$SOCK"
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
 fail() { echo "FAIL: $*" >&2; ctl logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
+# The hosted workflow's inverted leg accepts only a failure that names the
+# inversion it expected ("Inverted SELFTEST leg" in
+# ports/_shared/github-actions/template-pipeline.yml): "(selftest, must fail)"
+# for the generic SELFTEST=1 leg, "(selftest: must fail)" for a family flip.
+# Only the flipped assertion's own fail call uses these; any other failure in a
+# selftest run stays unmarked so the workflow retries it instead of accepting it.
+flip_fail() { fail "$* (selftest: must fail)"; }
+generic_fail() { fail "$* (selftest, must fail)"; }
 on_error() { echo "FAIL: line $1: '$2' exited $?" >&2; ctl logs --lines 40 >&2 || true; echo "FAIL: line $1: '$2'" >&2; }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
@@ -310,7 +342,7 @@ ctl wait 40 >/dev/null
 info "$SX" 101 4
 if [ "$SELFTEST" = 1 ]; then
     echo "(selftest: asserting the station holds 19,375)"
-    expect_station 19375
+    [ "$STATION" = 19375 ] || generic_fail "the station holds $STATION FE, expected 19375"
 else
     expect_station 20000
 fi
@@ -450,10 +482,13 @@ case "$DROP_FLAT" in
     *) fail "the drop carries no block_entity_data energy:500000: $DROP_LINE" ;;
 esac
 case "$DROP_FLAT" in
-    *'horizon_energy:500000'*) ;;
-    *) fail "the drop carries no custom_data horizon_energy:500000: $DROP_LINE" ;;
+    *'charginggadgets:energy":500000'*) ;;
+    *) fail "the drop carries no typed charginggadgets:energy 500000: $DROP_LINE" ;;
 esac
-echo "  drop readback: station item carrying block_entity_data energy:500000 and horizon_energy:500000"
+case "$DROP_FLAT" in
+    *'horizon_energy'*) fail "the drop still carries the legacy horizon_energy key: $DROP_LINE" ;;
+esac
+echo "  drop readback: station item carrying block_entity_data energy:500000 and typed charginggadgets:energy 500000"
 ctl command "gamemode creative" >/dev/null
 ctl wait 10 >/dev/null
 # Hold the carried drop itself (never a fresh item replace) and place it back.
@@ -482,7 +517,7 @@ ctl wait 6 >/dev/null
 info "$SX" 101 12
 if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_BREAK:-0}" = 1 ]; then
     echo "(selftest-break: asserting the restored station holds 499375)"
-    expect_station 499375
+    [ "$STATION" = 499375 ] || flip_fail "the restored station holds $STATION FE, expected 499375"
 else
     expect_station 500000
 fi
@@ -594,7 +629,7 @@ ctl wait 40 >/dev/null
 info "$SX" 101 -12
 if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_INSERT:-0}" = 1 ]; then
     echo "(selftest-insert: asserting the burned buffer holds 19375)"
-    expect_station 19375
+    [ "$STATION" = 19375 ] || flip_fail "the burned buffer holds $STATION FE, expected 19375"
 else
     expect_station 20000
 fi
@@ -650,7 +685,7 @@ echo "  charged shot pixels: FE red=$FE_PX burn amber=$BURN_PX panel grey=$PANEL
 [ "$PANEL_PX" -gt 0 ] || fail "charged shot has no panel background pixels"
 if [ "${SELFTEST_GUI:-0}" = 1 ]; then
     echo "(selftest-gui: asserting the charged FE fill is absent)"
-    [ "$FE_PX" = 0 ] || fail "selftest-gui: charged FE fill pixels $FE_PX, expected 0"
+    [ "$FE_PX" = 0 ] || flip_fail "selftest-gui: charged FE fill pixels $FE_PX, expected 0"
 else
     [ "$FE_PX" -gt 0 ] || fail "charged shot has no FE fill pixels (counter=$K_COUNTER)"
     [ "$BURN_PX" -gt 0 ] || fail "charged shot has no burn fill pixels (counter=$K_COUNTER)"
@@ -698,7 +733,7 @@ esac
     || fail "the two-item move did not conserve: station $STATION + pool $ITEM != 10000 (charge=$CHARGE)"
 if [ "${SELFTEST_MULTI:-0}" = 1 ]; then
     echo "(selftest-multi: asserting the pool holds 9375)"
-    expect_item 9375
+    [ "$ITEM" = 9375 ] || flip_fail "the pool holds $ITEM FE, expected 9375"
 else
     expect_item 10000
     expect_station 0
@@ -729,4 +764,512 @@ case "$CHARGE" in
 esac
 echo "  two-stone stack took nothing: station still holds $STATION FE (charge=$CHARGE)"
 
-echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE, the menu draws its background with FE and burn fills matching the parsed buffer and counter, and a two-item charge stack charges as one conserved pool while a two-stone stack takes nothing"
+echo "== M: the energy-bar hover tooltip =="
+tooltip_dark() { # tooltip_dark PNG GOX GOY GW GH -> dark tooltip-box pixels right of the bar
+    python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import sys
+from PIL import Image
+path, gox, goy, gw, gh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+im = Image.open(path).convert("RGB")
+w, h = im.size
+scale = w / gw if gw else 1.0
+x0, x1 = int((gox + 26) * scale), int((gox + 240) * scale)
+y0, y1 = int((goy + 30) * scale), int((goy + 100) * scale)
+px = im.load()
+dark = 0
+for yy in range(max(y0, 0), min(y1, h)):
+    for xx in range(max(x0, 0), min(x1, w)):
+        r, g, b = px[xx, yy]
+        if r < 90 and g < 90 and b < 90:
+            dark += 1
+print(dark)
+PY
+}
+panel_origin() {
+    local ui
+    ui=$(ctl ui)
+    GW=$(jq -r '.gui_size[0] | floor' <<<"$ui")
+    GH=$(jq -r '.gui_size[1] | floor' <<<"$ui")
+    [ -n "$GW" ] && [ "$GW" != "null" ] || fail "no GUI size to place the hover: $ui"
+    GOX=$(( (GW - 176) / 2 ))
+    GOY=$(( (GH - 166) / 2 ))
+    echo "  panel origin GUI $GOX,$GOY (window $GW x $GH)" >&2
+}
+# K's frozen rig at z=-12: full buffer pauses the burn with steps remaining.
+info "$SX" 101 -12
+expect_station 1000000
+[ "$COUNTER" -gt 0 ] || fail "the M rig is not burning: counter=$COUNTER"
+M_COUNTER=$COUNTER
+echo "  charged rig parsed exact before hover: FE=$STATION counter=$COUNTER/$MAXBURN"
+open_station_menu "$SX" 101 -12
+panel_origin
+HOVER_REPLY=$(ctl scroll-at $((GOX + 16)) $((GOY + 40)) 0 2>&1) || fail "hover scroll-at failed: $HOVER_REPLY"
+case "$HOVER_REPLY" in
+    *'"ok":true'*) ;;
+    *) fail "hover reply is not ok: $HOVER_REPLY" ;;
+esac
+echo "  hover reply: $HOVER_REPLY at GUI $((GOX + 16)),$((GOY + 40))" >&2
+ctl wait 20 >/dev/null
+ctl screenshot "$EV/gui-tooltip-charged.png" >/dev/null || fail "charged tooltip screenshot failed"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+info "$SX" 101 -12
+expect_station 1000000
+[ "$COUNTER" = "$M_COUNTER" ] || fail "the counter moved under the full buffer: $M_COUNTER -> $COUNTER"
+TIP_DARK=$(tooltip_dark "$EV/gui-tooltip-charged.png" "$GOX" "$GOY" "$GW" "$GH")
+echo "  charged tooltip dark pixels right of bar: $TIP_DARK (FE=$STATION counter=$M_COUNTER/$MAXBURN)"
+if [ "${SELFTEST_TOOLTIP:-0}" = 1 ]; then
+    echo "(selftest-tooltip: asserting the charged tooltip box is absent)"
+    [ "$TIP_DARK" = 0 ] || flip_fail "selftest-tooltip: charged tooltip pixels $TIP_DARK, expected 0"
+else
+    [ "$TIP_DARK" -gt 0 ] || fail "charged hover shows no tooltip box pixels"
+fi
+# Empty differential: the E2 station (0 FE, spent counter) shows the no-fuel form.
+info "$SX" 101 -4
+expect_station 0
+[ "$COUNTER" = 0 ] || fail "the empty differential is burning: counter=$COUNTER"
+open_station_menu "$SX" 101 -4
+panel_origin
+ctl scroll-at $((GOX + 16)) $((GOY + 40)) 0 >/dev/null || fail "empty hover scroll-at failed"
+ctl wait 20 >/dev/null
+ctl screenshot "$EV/gui-tooltip-empty.png" >/dev/null || fail "empty tooltip screenshot failed"
+ctl close >/dev/null 2>&1 || true
+ctl wait 4 >/dev/null
+TIP_DARK=$(tooltip_dark "$EV/gui-tooltip-empty.png" "$GOX" "$GOY" "$GW" "$GH")
+echo "  empty tooltip dark pixels right of bar: $TIP_DARK (no-fuel form, vision distinguishes the text)"
+[ "$TIP_DARK" -gt 0 ] || fail "empty hover shows no tooltip box pixels"
+
+echo "== O: a comparator beside the station reads its fill =="
+# The energy-handler redstone convention at this pin (vanilla container
+# formula): 0 empty, 1 + floor(14 * amount / capacity) between, 15 full.
+# At this pin a comparator has no block entity (`data get block` cannot read
+# it), so its output is measured where the game uses it: a redstone wire in
+# front of the comparator carries exactly the comparator's signal as its
+# `power` (the powah slice-14 rig). The rig station is leg I's at z=12, set
+# to exactly 500000 FE there and untouched since.
+block_prop() { # block_prop X Y Z NAME
+    ctl block "$1" "$2" "$3" | jq -r --arg s "$4" '
+        ((.state // "") | [scan("([a-z_]+)=([a-z0-9_]+)")] | map({key: .[0], value: .[1]}) | from_entries | .[$s]) // ""'
+}
+cmp_rig() { # cmp_rig X Y Z: comparator on the station's north face (facing south) + wire + nudge
+    ctl command "setblock $1 $2 $(($3 - 1)) minecraft:comparator[facing=south]" >/dev/null
+    ctl command "setblock $1 $2 $(($3 - 2)) minecraft:redstone_wire" >/dev/null
+    ctl wait 3 >/dev/null
+    ctl command "setblock $1 $(($2 + 1)) $(($3 - 1)) minecraft:redstone_block" >/dev/null
+    ctl wait 3 >/dev/null
+    ctl command "setblock $1 $(($2 + 1)) $(($3 - 1)) minecraft:air" >/dev/null
+    ctl wait 10 >/dev/null
+    [ "$(ctl block "$1" "$2" "$(($3 - 1))" | jq -r '.name // .block // empty')" = "minecraft:comparator" ] \
+        || fail "the comparator did not place at $1,$2,$(($3 - 1))"
+    [ "$(ctl block "$1" "$2" "$(($3 - 2))" | jq -r '.name // .block // empty')" = "minecraft:redstone_wire" ] \
+        || fail "the wire did not stay in front of the comparator at $1,$2,$(($3 - 2))"
+}
+cmp_signal() { block_prop "$SX" 101 10 power; }       # the wire at z=10, in front of the comparator at z=11
+cmp_powered() { block_prop "$SX" 101 11 powered; }    # the comparator at z=11
+info "$SX" 101 12
+expect_station 500000
+[ "$CAPACITY" = 1000000 ] || fail "the O rig capacity reads $CAPACITY, expected the 1000000 default before leg N"
+cmp_rig "$SX" 101 12
+CMP_SIG=$(cmp_signal)
+CMP_POW=$(cmp_powered)
+echo "  comparator at z=11 beside the 500000 FE station: powered=$CMP_POW, wire power=$CMP_SIG (expected 8 = 1 + floor(14*500000/1000000))"
+if [ "${SELFTEST_COMPARATOR:-0}" = 1 ] || [ "$SELFTEST" = 1 ]; then
+    echo "(selftest-comparator: asserting the half-full signal reads 7)"
+    [ "$CMP_SIG" = 7 ] || flip_fail "selftest-comparator: the half-full comparator reads $CMP_SIG, expected 7"
+else
+    [ "$CMP_POW" = true ] || fail "a comparator beside a half-full station must be powered, got '$CMP_POW'"
+    [ "$CMP_SIG" = 8 ] || fail "a comparator beside a 500000/1000000 station must read 8, got $CMP_SIG"
+fi
+# Empty differential: the same station at exactly 0 FE reads nothing.
+say "charginggadgets energy $SX 101 12 0"
+ctl wait 12 >/dev/null
+info "$SX" 101 12
+expect_station 0
+ctl wait 20 >/dev/null
+CMP_SIG=$(cmp_signal)
+CMP_POW=$(cmp_powered)
+echo "  empty station: powered=$CMP_POW, wire power=$CMP_SIG (expected 0)"
+[ "$CMP_SIG" = 0 ] || fail "a comparator beside an empty station must read 0, got $CMP_SIG"
+[ "$CMP_POW" = false ] || fail "a comparator beside an empty station must not be powered, got '$CMP_POW'"
+# Full: exactly the capacity reads 15.
+say "charginggadgets energy $SX 101 12 1000000"
+ctl wait 12 >/dev/null
+info "$SX" 101 12
+expect_station 1000000
+ctl wait 20 >/dev/null
+CMP_SIG=$(cmp_signal)
+echo "  full station: wire power=$CMP_SIG (expected 15)"
+[ "$CMP_SIG" = 15 ] || fail "a comparator beside a full station must read 15, got $CMP_SIG"
+
+echo "== N: the server config file sets the capacity =="
+CFG=$(find "$SCRATCH" -name 'charginggadgets-server.toml' -print -quit)
+[ -n "$CFG" ] || fail "no charginggadgets-server.toml was written under the scratch home"
+grep -q 'chargerMaxEnergy = 1000000' "$CFG" \
+    || fail "the written config does not hold the default 1000000: $(cat "$CFG")"
+echo "  config file: $CFG"
+place_station "$SX" 101 14
+info "$SX" 101 14
+[ "$CAPACITY" = 1000000 ] || fail "the default capacity reads $CAPACITY, expected 1000000"
+printf '[general]\nchargerMaxEnergy = 500000\n' > "$CFG.tmp"
+mv "$CFG.tmp" "$CFG"
+# The game polls config mtimes once a second on the server tick and fires
+# config_reloading with the new text; poll the parsed capacity until it lands.
+N_CAP=
+for _ in $(seq 1 30); do
+    ctl wait 20 >/dev/null
+    info "$SX" 101 14
+    if [ "$CAPACITY" = 500000 ]; then N_CAP=500000; break; fi
+done
+[ -n "$N_CAP" ] || fail "after rewriting the config to 500000 the capacity still reads $CAPACITY"
+if [ "${SELFTEST_CONFIG:-0}" = 1 ]; then
+    echo "(selftest-config: asserting the capacity reads 499375)"
+    [ "$CAPACITY" = 499375 ] || flip_fail "selftest-config: the configured capacity reads $CAPACITY, expected 499375"
+else
+    [ "$CAPACITY" = 500000 ] || fail "the configured capacity reads $CAPACITY, expected 500000"
+fi
+# A full-fill debit stops at exactly the configured capacity.
+say "charginggadgets energy $SX 101 14 999999"
+ctl wait 12 >/dev/null
+info "$SX" 101 14
+expect_station 500000
+[ "$CAPACITY" = 500000 ] || fail "the capacity moved under the fill: $CAPACITY"
+# A coal from 480000 burns 20,000 FE and stops exactly at the configured cap.
+say "charginggadgets energy $SX 101 14 480000"
+ctl wait 12 >/dev/null
+ctl container "$SX" 101 14 minecraft:coal 1 >/dev/null
+ctl wait 80 >/dev/null
+info "$SX" 101 14
+expect_station 500000
+# The charge slot's item buffer answers the configured capacity too.
+ctl command "execute in minecraft:the_end run item replace block $SX 101 14 container.1 with charginggadgets:charging_station 1" >/dev/null
+ctl wait 10 >/dev/null
+info "$SX" 101 14
+[ "$ITEM_CAP" = 500000 ] || fail "the charge item's capacity reads $ITEM_CAP, expected 500000 (charge=$CHARGE)"
+echo "  configured capacity proven: parsed capacity $CAPACITY, full-fill and coal burn stopped at 500000, item capacity $ITEM_CAP"
+
+echo "== P: the recipe-unlock advancement awards on recipe and on diamond =="
+# The carried advancement is vanilla's recipe-unlock shape (no display, so no
+# toast/chat): criteria has_the_recipe (recipe_unlocked) OR has_diamonds
+# (inventory_changed, #c:gems/diamond), reward unlocks the station recipe.
+# Progress is read live through the harness command, which renders the pin's
+# PlayerRef::advancements save-format JSON (no file flush is involved).
+# Sequence: nothing done -> recipe give awards has_the_recipe -> revoke
+# clears it -> a diamond awards has_diamonds. SELFTEST_ADVANCEMENT=1 flips
+# the diamond expectation to false.
+ADV_ID="charginggadgets:recipes/redstone/charging_station"
+adv_report() {
+    say "charginggadgets advancement"
+    ctl wait 12 >/dev/null
+    ADV_LINE=$(ctl messages 12 | jq -r '.chat[]' | grep -m1 'Advancement charginggadgets:recipes' || true)
+    [ -n "$ADV_LINE" ] || fail "no /charginggadgets advancement reply: $(ctl messages 12 | jq -c '.chat')"
+    echo "  $ADV_LINE" >&2
+}
+adv_has() { case "$ADV_LINE" in *"$1"*) return 0 ;; *) return 1 ;; esac; }
+adv_not_done() {
+    if adv_has "done=true" || adv_has "has_the_recipe=true" || adv_has "has_diamonds=true"; then
+        fail "expected no criterion done, report is '$ADV_LINE'"
+    fi
+}
+[ "$(inv_count minecraft:diamond)" = 0 ] \
+    || fail "the P rig already holds a diamond before any trigger: $(ctl inventory | jq -c '{hotbar,main}')"
+adv_report
+adv_not_done
+echo "  differential: nothing done before any trigger ('$ADV_LINE')"
+RECIPE_TAKE=$(ctl command "recipe take @s charginggadgets:charging_station" 2>&1)
+echo "  recipe take reply: $RECIPE_TAKE" >&2
+ctl wait 10 >/dev/null
+RECIPE_GIVE=$(ctl command "recipe give @s charginggadgets:charging_station" 2>&1)
+echo "  recipe give reply: $RECIPE_GIVE" >&2
+ctl wait 20 >/dev/null
+adv_report
+adv_has "has_the_recipe=true" \
+    || fail "has_the_recipe is not done after recipe give, report is '$ADV_LINE'"
+adv_has "done=true" \
+    || fail "the advancement is not done after recipe give, report is '$ADV_LINE'"
+echo "  recipe give awarded has_the_recipe for $ADV_ID"
+ctl command "advancement revoke @s only $ADV_ID" >/dev/null
+ctl wait 10 >/dev/null
+adv_report
+adv_not_done
+echo "  revoke cleared $ADV_ID ('$ADV_LINE')"
+ctl command "item replace entity @s hotbar.0 with minecraft:diamond 1" >/dev/null
+ctl wait 20 >/dev/null
+adv_report
+if [ "${SELFTEST_ADVANCEMENT:-0}" = 1 ]; then
+    echo "(selftest-advancement: asserting has_diamonds is false)"
+    adv_has "has_diamonds=false" \
+        || flip_fail "selftest-advancement: report is '$ADV_LINE', expected has_diamonds=false"
+else
+    adv_has "has_diamonds=true" \
+        || fail "has_diamonds is not done after receiving a diamond, report is '$ADV_LINE'"
+    adv_has "done=true" \
+        || fail "the advancement is not done after the diamond, report is '$ADV_LINE'"
+    echo "  diamond awarded has_diamonds for $ADV_ID"
+fi
+
+echo "== Q: the station item charge rides the registered component =="
+# Upstream keeps the item charge in the persistent charginggadgets:energy
+# component (CGDataComponents.ENERGY, int). The port registers that typed
+# component and writes charge there only; the legacy
+# minecraft:custom_data.horizon_energy key is read for old saves but never
+# written. Readback is the Inventory data line, parsed exact.
+inventory_line() {
+    ctl command "data get entity @s Inventory" >/dev/null
+    ctl wait 6 >/dev/null
+    INV_LINE=$(ctl messages 8 | jq -r '.chat[]' | grep -m1 'has the following entity data' || true)
+    [ -n "$INV_LINE" ] || fail "no inventory data reply: $(ctl messages 8 | jq -c '.chat')"
+    INV_FLAT=$(tr -d ' ' <<<"$INV_LINE")
+    echo "  $INV_LINE" >&2
+}
+ctl command "clear @s" >/dev/null
+ctl wait 6 >/dev/null
+ctl command "item replace entity @s hotbar.0 with charginggadgets:charging_station 1" >/dev/null
+ctl wait 6 >/dev/null
+inventory_line
+case "$INV_FLAT" in
+    *'charginggadgets:energy'*) fail "an uncharged station item already carries the energy component: $INV_LINE" ;;
+esac
+case "$INV_FLAT" in
+    *'horizon_energy'*) fail "an uncharged station item already carries the legacy key: $INV_LINE" ;;
+esac
+echo "  uncharged differential: neither the typed component nor the legacy key present"
+hold_station
+say "charginggadgets held 500000"
+ctl wait 12 >/dev/null
+HELD=$(ctl messages 12 | jq -r '.chat[]' | grep -m1 'held item' || true)
+echo "  $HELD"
+case "$HELD" in
+    *"500000/"*) ;;
+    *) fail "the held station item was not charged to 500000: $HELD" ;;
+esac
+inventory_line
+if [ "${SELFTEST_COMPONENT:-0}" = 1 ] || [ "$SELFTEST" = 1 ]; then
+    echo "(selftest-component: asserting the typed component carries 499375)"
+    case "$INV_FLAT" in
+        *'charginggadgets:energy":499375'*) ;;
+        *) flip_fail "selftest-component: the typed component does not carry 499375 in: $INV_LINE" ;;
+    esac
+else
+    case "$INV_FLAT" in
+        *'charginggadgets:energy":500000'*) ;;
+        *) fail "the held item's Inventory line carries no typed energy 500000: $INV_LINE" ;;
+    esac
+    case "$INV_FLAT" in
+        *'horizon_energy'*) fail "the held item still carries the legacy horizon_energy key: $INV_LINE" ;;
+    esac
+    echo "  typed component carries exactly 500000, legacy key absent"
+fi
+# Legacy-save differential: an item charged the pre-0.2.11 way (custom_data
+# horizon_energy) still reads its charge, and the next write migrates it to
+# the typed component without the legacy key.
+ctl command "item replace entity @s hotbar.0 with charginggadgets:charging_station[minecraft:custom_data={horizon_energy:500000}] 1" >/dev/null
+ctl wait 6 >/dev/null
+inventory_line
+case "$INV_FLAT" in
+    *'horizon_energy:500000'*) ;;
+    *) fail "the legacy-seated item does not carry horizon_energy:500000: $INV_LINE" ;;
+esac
+say "charginggadgets held 500000"
+ctl wait 12 >/dev/null
+inventory_line
+case "$INV_FLAT" in
+    *'charginggadgets:energy":500000'*) ;;
+    *) fail "the migrated legacy item carries no typed energy 500000: $INV_LINE" ;;
+esac
+case "$INV_FLAT" in
+    *'horizon_energy'*) fail "the migrated item still carries the legacy key: $INV_LINE" ;;
+esac
+echo "  legacy item read 500000 and migrated: typed component present, legacy key gone"
+
+echo "== R: /item fills the charge slot by direct write, info reads it back =="
+# Deviation 2 removed: the station item declares no ITEM energy capability
+# (upstream registers none), so /item is a direct slot-stack write and the
+# info readout reads the slot stack itself. Rig is leg N's station at z=14
+# (configured capacity 500000); seat a fresh discharged station item there
+# (the item leg N seated has tick-charged by now), with the buffer drained
+# first so the fresh item stays at 0 for the differential read.
+say "charginggadgets energy $SX 101 14 0"
+ctl wait 6 >/dev/null
+ctl command "execute in minecraft:the_end run item replace block $SX 101 14 container.1 with charginggadgets:charging_station 1" >/dev/null
+ctl wait 4 >/dev/null
+info "$SX" 101 14
+[ "$BUFFER" = 1 ] || fail "the R rig charge item declares no buffer readback: charge=$CHARGE"
+[ "$ITEM_CAP" = 500000 ] || fail "the R rig item capacity reads $ITEM_CAP, expected the configured 500000 (charge=$CHARGE)"
+expect_item 0
+say "charginggadgets item $SX 101 14 125000"
+ctl wait 12 >/dev/null
+ITEM_LINE=$(ctl messages 12 | jq -r '.chat[]' | grep -m1 'charge slot holds' || true)
+echo "  $ITEM_LINE"
+case "$ITEM_LINE" in
+    *"holds 125000/500000 FE"*) ;;
+    *) fail "the /item fill reply is not 125000/500000: $ITEM_LINE" ;;
+esac
+info "$SX" 101 14
+[ "$BUFFER" = 1 ] || fail "the charge item lost its buffer readback after /item: charge=$CHARGE"
+if [ "${SELFTEST_CAPABILITY:-0}" = 1 ] || [ "$SELFTEST" = 1 ]; then
+    echo "(selftest-capability: asserting the charge slot holds 124375)"
+    [ "$ITEM" = 124375 ] || flip_fail "the charge slot's item holds $ITEM FE, expected 124375"
+else
+    expect_item 125000
+fi
+echo "  /item direct fill proven: info reports ITEM=$ITEM BUFFER=$BUFFER CAP=$ITEM_CAP"
+
+echo "== S: an external block-energy insert above the configured cap clamps on read =="
+# Rig is leg N/R's station at z=14 (configured capacity 500000, declaration
+# capacity the 1,000,000 snapshot). Empty its charge slot so no tick charge
+# can drain the buffer during the reads, set 400000, insert 200000 through
+# the block-energy declaration, and assert the parsed info reads exactly the
+# configured 500000 (raw storage may hold 600000 until the next tick
+# truncates it — the 0.2.8 declared remainder).
+ctl command "execute in minecraft:the_end run item replace block $SX 101 14 container.1 with minecraft:air" >/dev/null
+ctl wait 4 >/dev/null
+say "charginggadgets energy $SX 101 14 400000"
+ctl wait 12 >/dev/null
+info "$SX" 101 14
+expect_station 400000
+[ "$CAPACITY" = 500000 ] || fail "the S rig capacity reads $CAPACITY, expected the configured 500000 from leg N"
+say "charginggadgets insert $SX 101 14 200000"
+ctl wait 12 >/dev/null
+INSERT_LINE=$(ctl messages 12 | jq -r '.chat[]' | grep -m1 'inserted' || true)
+echo "  $INSERT_LINE"
+case "$INSERT_LINE" in
+    *"inserted 200000"*) ;;
+    *) fail "the block-energy insert reply is not 'inserted 200000': $INSERT_LINE (all chat: $(ctl messages 12 | jq -c '.chat'))" ;;
+esac
+info "$SX" 101 14
+if [ "${SELFTEST_BLOCKINSERT:-0}" = 1 ] || [ "$SELFTEST" = 1 ]; then
+    echo "(selftest-blockinsert: asserting the clamped read holds 499375)"
+    [ "$STATION" = 499375 ] || flip_fail "the clamped read holds $STATION FE, expected 499375"
+else
+    expect_station 500000
+fi
+echo "  external insert clamped on read: station $STATION FE at configured capacity $CAPACITY"
+
+echo "== T: a hopper above feeds fuel and charge slots by the automation rules =="
+# Vanilla hopper over a fresh station at z=7: coal must land in the fuel
+# slot and burn exactly 20,000 FE; a station item must land in the charge
+# slot and tick-charge the buffer into its pool conserved; dirt must not
+# burn (refused by the automation rules, or inert in the fuel slot).
+place_station "$SX" 101 7
+info "$SX" 101 7
+expect_station 0
+ctl command "setblock $SX 102 7 minecraft:hopper" >/dev/null
+ctl wait 6 >/dev/null
+[ "$(block_name "$SX" 102 7)" = "minecraft:hopper" ] || fail "the hopper did not place at $SX,102,7 (got '$(block_name "$SX" 102 7)')"
+ctl command "item replace block $SX 102 7 container.0 with minecraft:coal 1" >/dev/null
+ctl wait 160 >/dev/null
+info "$SX" 101 7
+if [ "${SELFTEST_HOPPER:-0}" = 1 ]; then
+    echo "(selftest-hopper: asserting the hopper-fed coal burned 19375)"
+    [ "$STATION" = 19375 ] || flip_fail "the hopper-fed coal burned $STATION FE, expected 19375"
+else
+    expect_station 20000
+fi
+[ "$FUEL" = "empty" ] || fail "the hopper-fed coal did not burn out of the fuel slot: fuel=$FUEL"
+echo "  hopper-fed coal burned: buffer $STATION FE, fuel $FUEL"
+# Charge phase: exactly 10000 FE in the buffer, station item fed by hopper.
+say "charginggadgets energy $SX 101 7 10000"
+ctl wait 12 >/dev/null
+info "$SX" 101 7
+expect_station 10000
+ctl command "item replace block $SX 102 7 container.0 with charginggadgets:charging_station 1" >/dev/null
+ctl wait 160 >/dev/null
+info "$SX" 101 7
+[ $((STATION + ITEM)) -eq 10000 ] \
+    || fail "the hopper-fed charge move did not conserve: station $STATION + item $ITEM != 10000 (fuel=$FUEL charge=$CHARGE)"
+expect_station 0
+expect_item 10000
+echo "  hopper-fed station item charged conserved: station $STATION FE + item $ITEM FE (fuel=$FUEL charge=$CHARGE)"
+# Dirt differential: clear both slots and the buffer, feed dirt from the
+# hopper; it must not burn (refused stays in the hopper, or inert fuel).
+ctl command "execute in minecraft:the_end run item replace block $SX 101 7 container.0 with minecraft:air" >/dev/null
+ctl command "execute in minecraft:the_end run item replace block $SX 101 7 container.1 with minecraft:air" >/dev/null
+ctl wait 6 >/dev/null
+say "charginggadgets energy $SX 101 7 0"
+ctl wait 6 >/dev/null
+ctl command "item replace block $SX 102 7 container.0 with minecraft:dirt 1" >/dev/null
+ctl wait 120 >/dev/null
+info "$SX" 101 7
+expect_station 0
+ctl command "data get block $SX 102 7 Items" >/dev/null
+ctl wait 6 >/dev/null
+HOPPER_LINE=$(ctl messages 8 | jq -r '.chat[]' | grep -m1 'Items' || true)
+echo "  hopper Items after dirt feed: $HOPPER_LINE" >&2
+if [ "$FUEL" = "minecraft:dirt x1" ]; then
+    echo "  dirt inert in the fuel slot: fuel=$FUEL buffer $STATION FE"
+elif [ "$FUEL" = "empty" ]; then
+    case "$HOPPER_LINE" in
+        *'minecraft:dirt'*) echo "  dirt refused by automation rules, still in the hopper: $HOPPER_LINE" ;;
+        *) fail "the dirt vanished: fuel=$FUEL hopper=[$HOPPER_LINE] buffer=$STATION" ;;
+    esac
+else
+    fail "the dirt ended somewhere unexpected: fuel=$FUEL charge=$CHARGE buffer=$STATION"
+fi
+
+echo "== U: the carried recipe crafts the station in a vanilla crafting table =="
+# The recipe `iri/drd/ili` keys four carried c: tags; craft_check.py seats it
+# through the menu click path in a real 3x3 table and checks the result, the
+# consumption and one non-member control per tag key. The table stands at z=2,
+# clear of every station rig above.
+CRAFT_FLAG=""
+if [ "$SELFTEST" = 1 ] || [ "${SELFTEST_RECIPE:-0}" = 1 ]; then CRAFT_FLAG="--selftest"; fi
+if ! python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" "$SX" 101 2 $CRAFT_FLAG; then
+    if [ -n "$CRAFT_FLAG" ]; then flip_fail "the recipe craft leg failed"; else fail "the recipe craft leg failed"; fi
+fi
+
+echo "== V: the carried ko_kr/pt_br lang files serve translated strings =="
+# A block's menu title is its display name (block.charginggadgets.charging_station
+# for a mod block), resolved through the loaded language when the menu packet
+# arrives and parsed span by span from the `screen` reply. The ko_kr and pt_br
+# values exist only in the package's own carried lang files; a locale without
+# them falls back to en_us, which the differential below catches (the red run
+# on the bytes before the carry failed exactly here).
+place_station "$SX" 101 -10
+menu_title() { ctl screen | jq -r '[.title[]?.text] | join("")'; }
+read_menu_title() { # read_menu_title -> TITLE
+    open_station_menu "$SX" 101 -10
+    TITLE=$(menu_title)
+    ctl close >/dev/null 2>&1 || true
+    ctl wait 4 >/dev/null
+}
+set_lang() { # set_lang CODE
+    local reply get
+    reply=$(ctl options-set lang "$1") || fail "options-set lang $1 errored: $reply"
+    [ "$(jq -r '.ok // false' <<<"$reply")" = true ] || fail "options-set lang $1 refused: $reply"
+    [ "$(jq -r '.option.value // ""' <<<"$reply")" = "$1" ] || fail "options-set lang $1 did not apply: $reply"
+    get=$(ctl options-get lang | jq -r '.options.lang.value // ""')
+    [ "$get" = "$1" ] || fail "options-get lang reads '$get' after setting '$1'"
+    ctl wait 6 >/dev/null
+}
+set_lang en_us
+read_menu_title
+EN_TITLE=$TITLE
+[ "$EN_TITLE" = "Charging Station" ] \
+    || fail "the en_us menu title is '$EN_TITLE', expected 'Charging Station'"
+set_lang ko_kr
+read_menu_title
+KO_TITLE=$TITLE
+# The non-fallback differential: an unloaded ko_kr reads exactly the en_us text.
+[ "$KO_TITLE" != "$EN_TITLE" ] \
+    || fail "the ko_kr title '$KO_TITLE' equals en_us, so ko_kr.json did not load (fallback)"
+EXPECT_KO="충전소"
+if [ "${SELFTEST_LANG:-0}" = 1 ] || [ "$SELFTEST" = 1 ]; then
+    EXPECT_KO="Charging Station"
+    [ "$KO_TITLE" = "$EXPECT_KO" ] \
+        || flip_fail "the ko_kr menu title is '$KO_TITLE', expected '$EXPECT_KO'"
+else
+    [ "$KO_TITLE" = "$EXPECT_KO" ] \
+        || fail "the ko_kr menu title is '$KO_TITLE', expected '$EXPECT_KO'"
+fi
+set_lang pt_br
+read_menu_title
+PT_TITLE=$TITLE
+[ "$PT_TITLE" = "Estação de Carregamento" ] \
+    || fail "the pt_br menu title is '$PT_TITLE', expected 'Estação de Carregamento'"
+set_lang en_us
+read_menu_title
+[ "$TITLE" = "Charging Station" ] \
+    || fail "the title did not return to en_us ('$TITLE'), so the locale reads were not language-dependent"
+echo "  menu title by locale: en_us '$EN_TITLE', ko_kr '$KO_TITLE', pt_br '$PT_TITLE', restored '$TITLE'"
+
+echo "PASS: an empty station charges nothing, a non-fuel item makes no FE, one coal is exactly 20,000 FE, a full buffer fills a 999,000 FE item to its cap for exactly 1,000 FE, the charge slot takes exactly 2,500 FE a tick with no FE created or lost, a non-chargeable item and an empty buffer do nothing, a charged item fills the block it is placed as, a broken charged station drops an item carrying its FE which placing back restores exactly, the menu refuses dirt in the charge slot and stone in the fuel slot while coal placed through the menu burns exactly 20,000 FE, the menu draws its background with FE and burn fills matching the parsed buffer and counter, a two-item charge stack charges as one conserved pool while a two-stone stack takes nothing, hovering the energy bar shows its FE and burn-time tooltip, a comparator beside the station reads 8 at half FE, 0 empty and 15 full, the server config file sets the capacity the station, its fill clamp and its item buffer stop at, the recipe-unlock advancement awards on recipe give and on diamond, the station item charge rides the registered charginggadgets:energy component with the legacy key read-only, /item fills the charge slot by direct write with no item energy capability declared, an external block-energy insert above the configured cap clamps to exactly the cap on read, and a hopper above feeds coal to burn 20,000 FE and a station item to charge conserved, the carried charging-station recipe crafts one station in a real crafting table with every ingredient consumed and stays empty for a non-member of each tag key, and the carried ko_kr/pt_br lang files serve the station menu title translated (ko_kr 충전소, pt_br Estação de Carregamento) against the en_us title, with the title returning to English when en_us is set again"

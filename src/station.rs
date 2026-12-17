@@ -8,27 +8,105 @@
 //! insert-only buffer, the item's own buffer), that the saved compound reads
 //! back, the item's charge key, and the exact line `/charginggadgets info`
 //! prints.
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use mod_api::{
-    self, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent, BlockEntityTickReply,
-    BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, ClientHost, Component, ComponentId,
-    Compound, EnergyHandler, Host, HostTransaction, ITEM_ENERGY, ItemComponentHandler, ItemKey,
-    ItemPart, ItemPlace, ItemResource, ItemStack, LevelSide, MenuPart, MenuSlotRulesEvent,
-    ModContainer, ModEnergyBuffer, OnBlockPlacedByEvent, Registrar, Screen, ScreenDrawEvent,
-    ScreenEvent, ServerHost, Tag, Text, TooltipEvent, Transaction,
+    self, AnalogOutputEvent, BlockEntityEvent, BlockEntityPart, BlockEntityTickEvent,
+    BlockEntityTickReply, BlockEntityTicksEvent, BlockEntityTypeKey, BlockPart, CanPlaceItemEvent,
+    ClientHost, Component, ComponentId, Compound, Direction, ENERGY, HasAnalogOutputEvent, Host,
+    HostTransaction, ItemKey, ItemPart, ItemResource, ItemStack, LevelHost, LevelRef, LevelSide,
+    MenuPart, MenuSlotRulesEvent, ModContainer, ModEnergyBuffer, NeighbourUpdate,
+    OnBlockPlacedByEvent, Registrar, Screen, ScreenDrawEvent, ScreenEvent, ScreenTooltipEvent,
+    ServerHost, Tag, Text, TooltipEvent,
 };
 
 use crate::runtime::{
-    CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, SLOT_CHARGE, SLOT_FUEL, Station, burn_bar_height,
-    energy_bar_height, slot_accepts, stack_pool,
+    CAPACITY, FuelSlot, ItemBuffer, MAX_TRANSFER, SLOT_CHARGE, SLOT_FUEL, Station,
+    advancement_criterion_done, advancement_done, burn_bar_height, comparator_signal,
+    energy_bar_height, fill_to_target, parse_capacity, slot_accepts, stack_pool, tooltip_lines,
 };
+
+/// The configured buffer size (`general.chargerMaxEnergy` in the server
+/// config): upstream's default until `config_loading` hands the file back,
+/// then whatever the file holds. Read live by the tick, the commands, the
+/// item handler and the tooltip; the `block_energy` declaration keeps the
+/// default (it is snapshotted at registration, before a Server config loads
+/// for a world), so an external insert above the configured cap is clamped
+/// back on the next read.
+static CONFIGURED_CAPACITY: AtomicI32 = AtomicI32::new(CAPACITY);
+
+/// The capacity in force now.
+pub(crate) fn configured_capacity() -> i32 {
+    CONFIGURED_CAPACITY.load(Ordering::Relaxed).max(0)
+}
+
+/// `config_loading` / `config_reloading`: adopt the capacity the server
+/// config file now holds.
+pub(crate) fn apply_config_text(text: &str) {
+    CONFIGURED_CAPACITY.store(parse_capacity(text), Ordering::Relaxed);
+}
+
+/// The last comparator strength each station reported, keyed by dimension id
+/// and position. The pin's `analog_output` hook gets a `&dyn LevelHost`,
+/// which cannot resolve a block entity from a position (only a `Host` can),
+/// so the station's own tick mirrors its strength here and the Part reads the
+/// mirror — the pattern the powah and actuallyadditions comparator slices
+/// proved at this pin. A tick runs every server tick, so the mirror is at
+/// most one tick old; a changed mirror publishes an `OutputSignal` neighbour
+/// update, which is what makes a vanilla comparator beside the station
+/// re-read it.
+type AnalogCache = HashMap<(String, [i32; 3]), i32>;
+
+static ANALOG: LazyLock<Mutex<AnalogCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The strength a comparator reads at `pos` in `dimension`, or 0 for a
+/// station that has not ticked here yet.
+fn analog_at(dimension: &str, pos: [i32; 3]) -> i32 {
+    ANALOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(dimension.to_owned(), pos))
+        .copied()
+        .unwrap_or(0)
+        .clamp(0, 15)
+}
+
+/// The level the ticking block entity belongs to (the in-place level).
+fn in_place_level(host: &dyn ServerHost) -> Option<LevelRef> {
+    host.levels()
+        .list_levels()
+        .into_iter()
+        .find(|level| level.in_place(host))
+}
+
+/// Mirror `station`'s comparator strength and, when it changed, tell the
+/// comparators beside it to re-read (an equal value does nothing, so an idle
+/// station costs no updates).
+fn publish_analog(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], station: &Station) {
+    let strength = comparator_signal(station.energy, station.cap());
+    let dimension = level.dimension().id(&*host).unwrap_or_default();
+    let changed = {
+        let mut map = ANALOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert((dimension, pos), strength) != Some(strength)
+    };
+    if changed && let Some(state) = level.block_state(&*host, pos) {
+        let _ = level.update_neighbors(host, pos, state, NeighbourUpdate::OutputSignal);
+    }
+}
 
 /// The station block and its item (`BlockRegistry.CHARGING_STATION`).
 pub(crate) const STATION: &str = "charginggadgets:charging_station";
 
 /// The block entity type's path, in this mod's namespace.
 const STATION_TYPE: &str = "charging_station";
+
+/// The recipe-unlock advancement the content carries
+/// (`data/charginggadgets/advancement/recipes/redstone/charging_station.json`).
+pub(crate) const ADVANCEMENT_ID: &str = "charginggadgets:recipes/redstone/charging_station";
 
 /// The menu type the content declares (`data/charginggadgets/horizon/menu/`).
 pub(crate) const MENU: &str = "charginggadgets:charging_station_menu";
@@ -43,9 +121,16 @@ const KEY_ENERGY: &str = "energy";
 const KEY_COUNTER: &str = "counter";
 const KEY_MAX_BURN: &str = "maxburn";
 
-/// Where the station item keeps its charge: the retired `.hnmod`'s shape, the
-/// int `horizon_energy` under `minecraft:custom_data` (`native_item_energy`,
-/// API 307), so a charged item made before the migration keeps its charge.
+/// Where the station item keeps its charge now: upstream's registered
+/// persistent int component `charginggadgets:energy`
+/// (`CGDataComponents.ENERGY` at 5f6d7b63), declared through
+/// `Hooks::component_types`. Writes go there only.
+pub(crate) const ENERGY_COMPONENT: &str = "charginggadgets:energy";
+
+/// The legacy charge key, read only: the int `horizon_energy` under
+/// `minecraft:custom_data` (`native_item_energy`, API 307), so a charged item
+/// made before the typed migration keeps its charge on read and is migrated
+/// to the typed component on its next charge write.
 const CUSTOM_DATA: &str = "minecraft:custom_data";
 const ITEM_ENERGY_KEY: &str = "horizon_energy";
 
@@ -64,6 +149,12 @@ fn cooking_fuel() -> ComponentId {
         .expect("`minecraft:cooking_fuel` is a namespaced component id")
 }
 
+/// `charginggadgets:energy` as a component id, for presence reads.
+fn energy_component_id() -> ComponentId {
+    ComponentId::new(ENERGY_COMPONENT)
+        .expect("`charginggadgets:energy` is a namespaced component id")
+}
+
 /// `minecraft:custom_data` as the component the item's charge lives in.
 fn custom_data() -> ComponentId {
     ComponentId::new(CUSTOM_DATA).expect("`minecraft:custom_data` is a namespaced component id")
@@ -79,6 +170,47 @@ static STATION_KEY: OnceLock<ItemKey> = OnceLock::new();
 /// Remember the station item's registry key; registration runs before any tick.
 pub(crate) fn remember_item(key: ItemKey) {
     let _ = STATION_KEY.set(key);
+}
+
+/// The bucket item's registry key, resolved at registration for
+/// `can_place_item` (which has no host to look ids up with, matching upstream
+/// ChargerItemHandler's explicit bucket exception in the fuel slot).
+static BUCKET_KEY: OnceLock<ItemKey> = OnceLock::new();
+
+/// Remember the bucket item's registry key; registration runs before any tick.
+pub(crate) fn remember_bucket(key: ItemKey) {
+    let _ = BUCKET_KEY.set(key);
+}
+
+/// Whether `stack` is a plain bucket.
+fn is_bucket(stack: &ItemStack) -> bool {
+    BUCKET_KEY.get().is_some_and(|key| stack.item() == *key)
+}
+
+/// `minecraft:cooking_fuel` as a component a stack can be asked for without a
+/// host (`can_place_item` has none): presence is the fuel test upstream's
+/// automation rule makes (`getBurnTime > 0` there, the component here).
+struct CookingFuelTag;
+
+impl Component for CookingFuelTag {
+    type Value = Tag;
+
+    fn id(&self) -> &str {
+        "minecraft:cooking_fuel"
+    }
+
+    fn decode(&self, value: &Tag) -> Option<Tag> {
+        Some(value.clone())
+    }
+
+    fn encode(&self, value: Tag) -> Tag {
+        value
+    }
+}
+
+/// Whether `stack` carries the cooking-fuel component (a smelting fuel).
+fn is_fuel(stack: &ItemStack) -> bool {
+    stack.get(&CookingFuelTag).is_some()
 }
 
 /// The station item's registry key, resolved at registration for `block_drops`
@@ -117,6 +249,10 @@ pub(crate) fn container() -> ModContainer {
 /// The station's FE buffer (`native_block_entity_energy`, API 142): 1,000,000
 /// FE, any side may fill it up to a whole buffer a call, and nothing may drain
 /// it (`ChargerEnergyStorage.canExtract` is false and `extractEnergy` answers 0).
+/// The declaration is snapshotted at registration, before the Server config
+/// loads, so its capacity is the default even when the config sets another;
+/// the tick and every read clamp to the configured capacity (see
+/// [`CONFIGURED_CAPACITY`]).
 pub(crate) fn battery() -> ModEnergyBuffer {
     ModEnergyBuffer {
         capacity: CAPACITY,
@@ -125,13 +261,6 @@ pub(crate) fn battery() -> ModEnergyBuffer {
         insert_faces: [true; 6],
         extract_faces: [false; 6],
     }
-}
-
-/// The station item's own buffer (`native_item_energy_buffer`, API 307): the
-/// same capacity, filled only — upstream fills the block from the item when it
-/// is placed and never drains it.
-pub(crate) fn item_buffer() -> (u32, u32) {
-    (CAPACITY as u32, MAX_TRANSFER as u32)
 }
 
 /// The station menu (`native_screen`, API 19): upstream's 176 x 166 panel
@@ -161,8 +290,10 @@ const GUI_BURN: u32 = 0xFFFF_B600;
 
 /// The station saved in a block entity's compound; a fresh one is empty.
 pub(crate) fn read(saved: &Tag) -> Station {
+    let capacity = configured_capacity();
     Station {
-        energy: int(saved, KEY_ENERGY).clamp(0, CAPACITY),
+        capacity,
+        energy: int(saved, KEY_ENERGY).clamp(0, capacity),
         counter: int(saved, KEY_COUNTER),
         max_burn: int(saved, KEY_MAX_BURN),
     }
@@ -210,28 +341,28 @@ pub(crate) fn with_item_energy(data: &mut Compound, energy: i32) {
 /// puts only the stored FE on the dropped station item (its `energy` component),
 /// and placement fills the new block from it. The patch carries that FE both as
 /// vanilla `minecraft:block_entity_data` (`{id, energy}` only — never the burn
-/// counter, whose fuel slot spilled) and as this item's `custom_data` charge,
-/// the same value through both carriers; placement merges are absolute-set
-/// clamped, so the two never add. An empty station's drop carries nothing.
+/// counter, whose fuel slot spilled) and as the typed
+/// `charginggadgets:energy` component, the same value through both carriers;
+/// placement merges are absolute-set clamped, so the two never add. An empty
+/// station's drop carries nothing.
 pub(crate) fn drop_patch(energy: i32) -> Compound {
-    let energy = energy.clamp(0, CAPACITY);
+    let energy = energy.clamp(0, configured_capacity());
     if energy == 0 {
         return Compound::new();
     }
     let mut payload = Compound::new();
     payload.insert("id".into(), Tag::String(STATION_TYPE_ID.into()));
     payload.insert(KEY_ENERGY.into(), Tag::Int(energy));
-    let mut data = Compound::new();
-    with_item_energy(&mut data, energy);
     let mut patch = Compound::new();
     patch.insert(BLOCK_ENTITY_DATA.into(), Tag::Compound(payload));
-    patch.insert(CUSTOM_DATA.into(), Tag::Compound(data));
+    patch.insert(ENERGY_COMPONENT.into(), Tag::Int(energy));
     patch
 }
 
 /// What `/charginggadgets info` prints about one block entity.
 pub(crate) struct Sight {
     pub(crate) pos: [i32; 3],
+    pub(crate) capacity: i32,
     pub(crate) energy: i32,
     pub(crate) counter: i32,
     pub(crate) max_burn: i32,
@@ -270,7 +401,7 @@ impl Sight {
         format!(
             "Charging Station at {:?}: {}/{} FE, burning {}/{} steps, fuel {fuel}, charge {charge}, \
              t={t}",
-            self.pos, self.energy, CAPACITY, self.counter, self.max_burn,
+            self.pos, self.energy, self.capacity, self.counter, self.max_burn,
         )
     }
 }
@@ -302,6 +433,7 @@ pub(crate) fn info_line(host: &mut dyn ServerHost, pos: [i32; 3]) -> Option<Stri
     let station = read(&saved);
     let sight = Sight {
         pos,
+        capacity: station.capacity,
         energy: station.energy,
         counter: station.counter,
         max_burn: station.max_burn,
@@ -311,24 +443,24 @@ pub(crate) fn info_line(host: &mut dyn ServerHost, pos: [i32; 3]) -> Option<Stri
     Some(sight.line(level.game_time(&*host).unwrap_or(0)))
 }
 
-/// The charge slot's item buffer, as the item energy capability answers it:
-/// its amount and capacity, or `None` for an item without one.
+/// The charge slot's item buffer: its amount and capacity, read directly
+/// from the slot stack (the station item declares no item-energy capability,
+/// matching upstream), or `None` for an item without a buffer.
 fn item_buffer_of(
     host: &mut dyn ServerHost,
     level: mod_api::LevelRef,
     pos: [i32; 3],
 ) -> Option<(i32, i32)> {
-    let place = ItemPlace::BlockEntity {
-        level,
-        pos,
-        side: None,
-        slot: CHARGE_SLOT,
-    };
-    let handler = place.capability(host, &ITEM_ENERGY)?;
-    Some((
-        i32::try_from(handler.amount(host)).unwrap_or(i32::MAX),
-        i32::try_from(handler.capacity(host)).unwrap_or(i32::MAX),
-    ))
+    let entity = host.block_entity(level, pos)?;
+    let stack = entity
+        .item_slot(&*host, CHARGE_SLOT as u32)
+        .ok()
+        .flatten()?;
+    if !is_station_item(&stack) {
+        return None;
+    }
+    let capacity = configured_capacity();
+    Some((raw_charge(&stack).clamp(0, capacity), capacity))
 }
 
 /// `/charginggadgets energy <pos> <amount>`: set the buffer's amount, the
@@ -342,7 +474,7 @@ pub(crate) fn set_energy(host: &mut dyn ServerHost, pos: [i32; 3], amount: i32) 
         return None;
     }
     let entity = host.block_entity(level, pos)?;
-    let energy = amount.clamp(0, CAPACITY);
+    let energy = amount.clamp(0, configured_capacity());
     let mut patch = Compound::new();
     patch.insert(KEY_ENERGY.into(), Tag::Int(energy));
     // `merge_data` is `/data merge block`: it loads the patch and marks the chunk
@@ -350,11 +482,35 @@ pub(crate) fn set_energy(host: &mut dyn ServerHost, pos: [i32; 3], amount: i32) 
     entity.merge_data(host, patch).ok().map(|_| energy)
 }
 
+/// `/charginggadgets insert <pos> <amount>`: offer `amount` FE to the
+/// station at `pos` through its block-energy declaration (`ENERGY`
+/// capability, east face — the route a foreign machine's insert takes),
+/// answering how much the declaration accepted. The declaration's capacity
+/// is the registration-time snapshot (the 1,000,000 default), so an insert
+/// can store above a lowered configured cap in the raw compound; every
+/// read/tick clamps it back (the 0.2.8 declared remainder, exercised by
+/// leg S). `None` when no charging station stands there.
+pub(crate) fn insert_energy(host: &mut dyn ServerHost, pos: [i32; 3], amount: i32) -> Option<u32> {
+    let level = host.level(host.dimension())?;
+    if level.block(&*host, pos)?.id(&*host) != STATION {
+        return None;
+    }
+    let handler = level.capability(host, &ENERGY, pos, Some(Direction::East))?;
+    let offer = u32::try_from(amount.max(0)).unwrap_or(u32::MAX);
+    let accepted = host
+        .transaction(|host, tx| {
+            Ok::<u32, std::convert::Infallible>(handler.insert(host, tx, offer))
+        })
+        .unwrap_or(0);
+    Some(accepted)
+}
+
 /// `/charginggadgets item <pos> <amount>`: charge the item in the station's
-/// charge slot up to `target` FE, or `None` when the slot holds no item with a
-/// buffer. Only a fill is possible: the station item's buffer has no extract
-/// limit (`canExtract` is false upstream), so `Some(target)` means the item
-/// reached it.
+/// charge slot up to `target` FE by a direct stack write (the station item
+/// declares no item-energy capability, matching upstream), or `None` when
+/// the slot holds no station item. Only a fill is possible: the station
+/// item's buffer has no extract limit (`canExtract` is false upstream), so
+/// `Some(stored)` means the item reached the fill target.
 pub(crate) fn set_item_energy(
     host: &mut dyn ServerHost,
     pos: [i32; 3],
@@ -364,13 +520,29 @@ pub(crate) fn set_item_energy(
     if level.block(&*host, pos)?.id(&*host) != STATION {
         return None;
     }
-    let place = ItemPlace::BlockEntity {
-        level,
-        pos,
-        side: None,
-        slot: CHARGE_SLOT,
-    };
-    fill_to(host, &place, target)
+    let entity = host.block_entity(level, pos)?;
+    let mut stack = entity
+        .item_slot(&*host, CHARGE_SLOT as u32)
+        .ok()
+        .flatten()?;
+    if !is_station_item(&stack) {
+        return None;
+    }
+    let wanted = fill_to_target(
+        raw_charge(&stack),
+        target,
+        configured_capacity(),
+        MAX_TRANSFER,
+    );
+    let stored = charge_stack(&mut stack, wanted);
+    let _ = host.transaction(|host, tx| {
+        Ok::<bool, std::convert::Infallible>(
+            entity
+                .set_item_slot(host, tx, CHARGE_SLOT as u32, Some(stack))
+                .is_ok(),
+        )
+    });
+    Some(stored)
 }
 
 /// `/charginggadgets held <amount>`: fill the station item in the acting player's main hand, the
@@ -390,9 +562,32 @@ pub(crate) fn set_held_energy(host: &mut dyn ServerHost, player: u128, target: i
     if !is_station_item(&stack) {
         return None;
     }
-    let stored = charge_stack(&mut stack, target.clamp(0, CAPACITY));
+    let stored = charge_stack(&mut stack, target.clamp(0, configured_capacity()));
     held.set_inventory_slot(host, slot, Some(stack)).ok()?;
     Some(stored)
+}
+
+/// `/charginggadgets advancement`: the acting player's progress on the
+/// carried recipe-unlock advancement, read live through
+/// `PlayerRef::advancements` (the save-format JSON the pin renders now, no
+/// file flush needed) and parsed by the runtime helpers.
+pub(crate) fn advancement_line(host: &mut dyn ServerHost, player: u128) -> String {
+    let id = ADVANCEMENT_ID;
+    let Some(player) = host.player(player) else {
+        return format!("Advancement {id}: unavailable");
+    };
+    let Some(json) = player.advancements(&*host) else {
+        return format!("Advancement {id}: unavailable");
+    };
+    if !json.contains(&format!("\"{id}\":")) {
+        return format!("Advancement {id}: absent");
+    }
+    format!(
+        "Advancement {id}: done={} has_the_recipe={} has_diamonds={}",
+        advancement_done(&json, id),
+        advancement_criterion_done(&json, id, "has_the_recipe"),
+        advancement_criterion_done(&json, id, "has_diamonds"),
+    )
 }
 
 /// `minecraft:custom_data` as a component a stack can be handed (`ItemStack::set`), so the
@@ -415,117 +610,93 @@ impl Component for CustomDataComponent {
     }
 }
 
+/// `charginggadgets:energy` as a component a stack can be handed
+/// (`ItemStack::set`): the typed int the charge lives in since 0.2.11.
+struct EnergyComponent;
+
+impl Component for EnergyComponent {
+    type Value = Tag;
+
+    fn id(&self) -> &str {
+        ENERGY_COMPONENT
+    }
+
+    fn decode(&self, value: &Tag) -> Option<Tag> {
+        matches!(value, Tag::Int(_)).then(|| value.clone())
+    }
+
+    fn encode(&self, value: Tag) -> Tag {
+        value
+    }
+}
+
+/// The charge `stack` carries raw (no pool rule): the typed component when
+/// present, else the legacy `custom_data.horizon_energy` for saves made
+/// before the typed migration.
+fn raw_charge(stack: &ItemStack) -> i32 {
+    if let Some(patch) = stack.components()
+        && let Some(Tag::Int(value)) = patch.as_nbt().get(&ENERGY_COMPONENT.into())
+    {
+        return (*value).max(0);
+    }
+    match custom_data_of(stack) {
+        Some(data) => item_energy_of(&data),
+        None => 0,
+    }
+}
+
+/// Remove the legacy charge key from `stack`'s custom_data, if it has one:
+/// the typed component is the only carrier after a write.
+fn strip_legacy_charge(stack: &mut ItemStack) {
+    if let Some(mut data) = custom_data_of(stack)
+        && data.contains_key(&ITEM_ENERGY_KEY.into())
+    {
+        with_item_energy(&mut data, 0);
+        let _ = stack.set(&CustomDataComponent, Tag::Compound(data));
+    }
+}
+
 /// Set `stack`'s stored charge to `target` (never below what it holds), answering the charge it
-/// carries afterwards.
+/// carries afterwards. Writes the typed component only and strips the legacy key.
 fn charge_stack(stack: &mut ItemStack, target: i32) -> i32 {
-    let mut data = custom_data_of(stack).unwrap_or_default();
-    let held = item_energy_of(&data).clamp(0, CAPACITY);
-    let wanted = target.max(held).clamp(0, CAPACITY);
-    with_item_energy(&mut data, wanted);
-    let _ = stack.set(&CustomDataComponent, Tag::Compound(data));
+    let capacity = configured_capacity();
+    let held = raw_charge(stack).clamp(0, capacity);
+    let wanted = target.max(held).clamp(0, capacity);
+    if wanted > 0 {
+        let _ = stack.set(&EnergyComponent, Tag::Int(wanted));
+    } else {
+        stack.remove(&EnergyComponent);
+    }
+    strip_legacy_charge(stack);
     wanted
-}
-
-/// Fill the item at `place` up to `target` FE, or `None` when it has no buffer.
-/// Answers what the item holds after the fill, which is `target` unless its own
-/// capacity or per-insert limit stopped short.
-fn fill_to(host: &mut dyn ServerHost, place: &ItemPlace, target: i32) -> Option<i32> {
-    let handler = place.capability(host, &ITEM_ENERGY)?;
-    let held = i32::try_from(handler.amount(host)).unwrap_or(i32::MAX);
-    if target > held {
-        let offer = u32::try_from(target - held).unwrap_or(u32::MAX);
-        let _ = host.transaction(|host, tx| {
-            Ok::<u32, std::convert::Infallible>(handler.insert(host, tx, offer))
-        });
-    }
-    Some(i32::try_from(handler.amount(host)).unwrap_or(i32::MAX))
-}
-
-/// The station item's charge as `Capabilities.Energy.ITEM`: the int under
-/// `minecraft:custom_data`, filled only, kept in the item where it lives (the
-/// stock `ItemComponentHandler` rewrites that item in the caller's transaction,
-/// so a stack of more than one splits off the charged item).
-pub(crate) struct StationEnergy {
-    data: ItemComponentHandler,
-    capacity: u32,
-    max_insert: u32,
-}
-
-impl StationEnergy {
-    /// The charge of the item at `place`.
-    pub(crate) fn new(place: ItemPlace) -> Self {
-        let (capacity, max_insert) = item_buffer();
-        Self {
-            data: ItemComponentHandler::new(place, custom_data()),
-            capacity,
-            max_insert,
-        }
-    }
-
-    /// What the item holds now.
-    fn held(&self, host: &mut dyn ServerHost) -> i32 {
-        match self.data.read(host) {
-            Some(Tag::Compound(data)) => item_energy_of(&data),
-            _ => 0,
-        }
-    }
-
-    /// Rewrites the item as holding `energy`: `moved` when that went through,
-    /// else 0.
-    fn rewrite(&self, host: &mut dyn ServerHost, tx: &Transaction, energy: i32, moved: i32) -> i32 {
-        let mut data = match self.data.read(host) {
-            Some(Tag::Compound(data)) => data,
-            _ => Compound::new(),
-        };
-        with_item_energy(&mut data, energy);
-        let value = (!data.is_empty()).then_some(Tag::Compound(data));
-        if self.data.write(host, tx, value) {
-            moved
-        } else {
-            0
-        }
-    }
-}
-
-impl EnergyHandler for StationEnergy {
-    fn amount(&self, host: &mut dyn ServerHost) -> u32 {
-        u32::try_from(self.held(host)).unwrap_or(0)
-    }
-
-    fn capacity(&self, _: &mut dyn ServerHost) -> u32 {
-        self.capacity
-    }
-
-    fn insert(&self, host: &mut dyn ServerHost, tx: &Transaction, amount: u32) -> u32 {
-        let held = self.held(host);
-        let room = i32::try_from(self.capacity)
-            .unwrap_or(i32::MAX)
-            .saturating_sub(held);
-        match (amount, self.max_insert) {
-            (0, _) | (_, 0) => 0,
-            (amount, max) => {
-                let went = i32::try_from(amount)
-                    .unwrap_or(i32::MAX)
-                    .min(i32::try_from(max).unwrap_or(i32::MAX))
-                    .min(room);
-                match went {
-                    0 => 0,
-                    went => u32::try_from(self.rewrite(host, tx, held + went, went)).unwrap_or(0),
-                }
-            }
-        }
-    }
-
-    fn extract(&self, _: &mut dyn ServerHost, _: &Transaction, _: u32) -> u32 {
-        0
-    }
 }
 
 /// The station's behaviour: a block entity, ticked on the server, with a menu.
 pub(crate) struct StationPart;
 
 #[mod_api::horizon_part]
-impl BlockPart for StationPart {}
+impl BlockPart for StationPart {
+    /// A comparator beside the station reads its buffer: the station declares
+    /// it has an analogue output. Answered from the block state alone, as the
+    /// hook asks.
+    fn has_analog_output(&self, level: &dyn LevelHost, event: &mut HasAnalogOutputEvent) {
+        if level.state_block(event.state) == Some(STATION) {
+            event.output = true;
+        }
+    }
+
+    /// The comparator reading: the strength the station's tick last mirrored
+    /// ([`publish_analog`]), the vanilla container formula over its energy
+    /// and configured capacity. The game clamps the answer to 0..=15.
+    fn analog_output(&self, level: &dyn LevelHost, event: &mut AnalogOutputEvent) {
+        if level.state_block(event.state) == Some(STATION) {
+            event.output = analog_at(
+                event.dimension.key().id(),
+                [event.pos.x, event.pos.y, event.pos.z],
+            );
+        }
+    }
+}
 
 #[mod_api::horizon_part]
 impl BlockEntityPart for StationPart {
@@ -541,6 +712,37 @@ impl BlockEntityPart for StationPart {
     /// `EntityBlock.getTicker`: it ticks. Never clear a value an earlier mod set.
     fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
         event.ticks = true;
+    }
+
+    /// Automation inserts (hopper/dropper/loot/capability paths) into this
+    /// station's slots, upstream `ChargerItemHandler.insertItem`'s per-slot
+    /// rules: the fuel slot takes a bucket or a smelting fuel, the charge
+    /// slot takes the station item (the one item this port's tick charges —
+    /// upstream gates on the item-energy capability the station item does
+    /// not answer there, recorded in deviation 4). The event carries no
+    /// host, so the fuel read is host-free and partial (measured in game,
+    /// run 49730590824: a plain coal stack's patch carries no cooking-fuel
+    /// component, so presence-on-patch alone refuses real fuel): the fuel
+    /// slot refuses the station item explicitly and accepts bucket or
+    /// patch-fuel explicitly, everything else keeps the engine's answer
+    /// (`None`) — a non-fuel item then sits inert in the fuel slot and the
+    /// tick refuses it, where upstream's handler refuses it at the slot.
+    /// Other slots keep the engine's answer (`None`).
+    fn can_place_item(&self, event: &mut CanPlaceItemEvent<'_>) -> Option<bool> {
+        let slot = event.slot as usize;
+        if slot == SLOT_CHARGE {
+            return Some(is_station_item(event.stack));
+        }
+        if slot != SLOT_FUEL {
+            return None;
+        }
+        if is_station_item(event.stack) {
+            return Some(false);
+        }
+        if is_bucket(event.stack) || is_fuel(event.stack) {
+            return Some(true);
+        }
+        None
     }
 
     /// One server tick: burn (`tryBurn` + `burn` + `initBurn`), then charge the
@@ -571,6 +773,11 @@ impl BlockEntityPart for StationPart {
         let data_changed = event.entity.data != data;
         if data_changed {
             event.entity.data = data;
+        }
+        // Mirror the comparator strength and wake a neighbouring comparator
+        // when it moved (the energy command's writes land here next tick).
+        if let Some(level) = in_place_level(host) {
+            publish_analog(host, level, event.pos, &station);
         }
         if !resized && !data_changed && station == before {
             *event.reply = BlockEntityTickReply::Unchanged;
@@ -622,6 +829,24 @@ impl BlockEntityPart for StationPart {
         // clear of the energy bar; the inventory label above the grid.
         draw.text("Charging Station", [x + 55.0, y + 8.0], 0xFF40_4040, false);
         draw.text("Inventory", [x + 8.0, y + 74.0], 0xFF40_4040, false);
+    }
+
+    /// The energy-bar hover tooltip (`screen_tooltip`): over the bar's hit
+    /// region (upstream `(7,25) x (7,80)` from the panel origin, as
+    /// `ChargingStationScreen.render` tests the mouse) it pushes upstream's
+    /// two lines — the energy line and the no-fuel or burn-time line — from
+    /// the same data slots the bars draw from.
+    fn screen_tooltip(&self, _host: &dyn ClientHost, event: &mut ScreenTooltipEvent<'_>) {
+        let [x, y] = event.at;
+        if !(x > 7.0 && x < 25.0 && y > 7.0 && y < 80.0) {
+            return;
+        }
+        let energy = event.data.first().copied().unwrap_or(0) * 32;
+        let capacity = event.data.get(1).copied().unwrap_or(0) * 32;
+        let counter = event.data.get(2).copied().unwrap_or(0);
+        let (line1, line2) = tooltip_lines(energy, capacity, counter);
+        event.lines.push(line1);
+        event.lines.push(line2);
     }
 }
 
@@ -682,7 +907,7 @@ fn charge_slot(station: &mut Station, slot: &mut Option<ItemStack>) {
     }
     let moved = station.charge_step(Some(ItemBuffer {
         energy: stack_charge(stack),
-        capacity: CAPACITY,
+        capacity: station.cap(),
         max_insert: MAX_TRANSFER,
     }));
     if moved <= 0 {
@@ -703,10 +928,7 @@ fn charge_slot(station: &mut Station, slot: &mut Option<ItemStack>) {
 /// The charge pool `stack` carries: one component for the whole stack
 /// (upstream's stack-wide energy), whatever its count.
 fn stack_charge(stack: &ItemStack) -> i32 {
-    match custom_data_of(stack) {
-        Some(data) => stack_pool(stack.count(), item_energy_of(&data)),
-        None => 0,
-    }
+    stack_pool(stack.count(), raw_charge(stack))
 }
 
 /// `stack`'s `minecraft:custom_data`, if it has one.
@@ -724,17 +946,23 @@ fn charged(stack: &ItemStack, amount: i32) -> Option<(i32, ItemStack)> {
     if stack.count() == 0 {
         return None;
     }
-    let mut data = custom_data_of(stack).unwrap_or_default();
-    let held = stack_pool(stack.count(), item_energy_of(&data));
-    let room = CAPACITY.saturating_sub(held).max(0);
+    let held = stack_pool(stack.count(), raw_charge(stack));
+    let room = configured_capacity().saturating_sub(held).max(0);
     let took = amount.clamp(0, MAX_TRANSFER).min(room);
     if took == 0 {
         return None;
     }
-    with_item_energy(&mut data, held + took);
     let mut charged = stack.clone();
     let mut patch = Compound::new();
-    patch.insert(CUSTOM_DATA.into(), Tag::Compound(data));
+    patch.insert(ENERGY_COMPONENT.into(), Tag::Int(held + took));
+    // A legacy-keyed stack migrates on this write: the patch also rewrites
+    // its custom_data without the legacy key.
+    if let Some(mut data) = custom_data_of(&charged)
+        && data.contains_key(&ITEM_ENERGY_KEY.into())
+    {
+        with_item_energy(&mut data, 0);
+        patch.insert(CUSTOM_DATA.into(), Tag::Compound(data));
+    }
     charged.apply_components(&patch).ok()?;
     Some((took, charged))
 }
@@ -789,7 +1017,7 @@ impl ItemPart for StationItemPart {
                 "screen.charginggadgets.energy",
                 vec![
                     Text::literal(energy.to_string()),
-                    Text::literal(CAPACITY.to_string()),
+                    Text::literal(configured_capacity().to_string()),
                 ],
             ),
             0xFF55FF55,
@@ -800,7 +1028,7 @@ impl ItemPart for StationItemPart {
     /// (`ChargingStationItem.updateCustomBlockEntityTag`), API 14's
     /// `place_block` at the retired pin.
     fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
-        let amount = item_energy(host, event.stack).clamp(0, CAPACITY);
+        let amount = item_energy(host, event.stack).clamp(0, configured_capacity());
         if amount == 0 {
             return;
         }
@@ -820,12 +1048,16 @@ impl ItemPart for StationItemPart {
     }
 }
 
-/// The charge the item `stack` keeps, 0 when it has none: its
-/// `minecraft:custom_data.horizon_energy`, the shape API 307 wrote.
+/// The charge the item `stack` keeps, 0 when it has none: its typed
+/// `charginggadgets:energy` int, falling back to the legacy
+/// `minecraft:custom_data.horizon_energy` for pre-migration saves.
 fn item_energy(host: &dyn Host, stack: &ItemStack) -> i32 {
-    match ItemResource::of(stack).value(host, &custom_data()) {
-        Some(Tag::Compound(data)) => item_energy_of(&data),
-        _ => 0,
+    match ItemResource::of(stack).value(host, &energy_component_id()) {
+        Some(Tag::Int(value)) => value.max(0),
+        _ => match ItemResource::of(stack).value(host, &custom_data()) {
+            Some(Tag::Compound(data)) => item_energy_of(&data),
+            _ => 0,
+        },
     }
 }
 
@@ -870,15 +1102,6 @@ mod tests {
     }
 
     #[test]
-    fn the_station_item_declares_the_block_s_buffer_filled_only() {
-        assert_eq!(
-            item_buffer(),
-            (CAPACITY as u32, MAX_TRANSFER as u32),
-            "the item keeps the block's buffer and is filled, never drained"
-        );
-    }
-
-    #[test]
     fn a_fresh_compound_is_an_empty_station() {
         assert_eq!(read(&Tag::Compound(Compound::new())), Station::new());
     }
@@ -887,6 +1110,7 @@ mod tests {
     fn the_tick_s_state_reads_back_from_the_compound_it_wrote() {
         let mut saved = Tag::Compound(Compound::new());
         let state = Station {
+            capacity: CAPACITY,
             energy: 20_000,
             counter: 12,
             max_burn: 32,
@@ -928,6 +1152,7 @@ mod tests {
     #[test]
     fn the_info_line_is_the_one_the_e2e_asserts() {
         let sight = Sight {
+            capacity: CAPACITY,
             pos: [202, 101, 0],
             energy: 20_000,
             counter: 0,
@@ -977,13 +1202,14 @@ mod tests {
             payload.get(KEY_COUNTER).is_none() && payload.get(KEY_MAX_BURN).is_none(),
             "upstream carries only FE: no burn counter rides the drop (its fuel slot spilled)"
         );
-        let Some(Tag::Compound(data)) = patch.get(CUSTOM_DATA) else {
-            panic!("the drop carries no custom_data charge: {patch:?}");
-        };
         assert_eq!(
-            item_energy_of(data),
-            500_000,
-            "the item's own charge key carries the same FE for tooltip and placement"
+            patch.get(ENERGY_COMPONENT),
+            Some(&Tag::Int(500_000)),
+            "the typed charginggadgets:energy component carries the same FE for tooltip and placement"
+        );
+        assert!(
+            patch.get(CUSTOM_DATA).is_none(),
+            "the drop never writes the legacy custom_data charge key: {patch:?}"
         );
     }
 
